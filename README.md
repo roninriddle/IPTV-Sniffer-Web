@@ -2,7 +2,7 @@
 
 从机顶盒开机流量中发现频道，管理订阅、EPG 与回看，并提供固定的播放器订阅地址。适用于飞牛 NAS、Linux Docker 和交换机镜像口环境。
 
-当前稳定版 **1.4.1** 增加回看解码验证、RTSP 跳转和路由诊断，以及频道验证记录。完整变化见 [1.4.1 更新说明](docs/releases/1.4.1.md)。
+当前版本 **1.4.2** 更新 Docker 镜像中的 Alpine 安全依赖，包含回看解码验证、RTSP 路由诊断和频道验证记录。完整变化见 [1.4.2 更新说明](docs/releases/1.4.2.md)。
 
 ## 快速开始
 
@@ -18,10 +18,10 @@ docker run -d \
   -e TZ=Asia/Shanghai \
   -v "$(pwd)/data:/app/data" \
   -v "$(pwd)/output:/app/output" \
-  roninriddle/iptv-sniffer-web:1.4.1
+  roninriddle/iptv-sniffer-web:1.4.2
 ```
 
-访问 `http://宿主机IP:8787`。正式标签 `1.4.1` 与 `latest` 指向同一稳定版，镜像支持 `linux/amd64` 和 `linux/arm64`。
+访问 `http://宿主机IP:8787`。镜像支持 `linux/amd64` 和 `linux/arm64`，发布成功后可用 `1.4.2` 或 `latest` 标签获取。
 
 `data/` 保存频道、设置、认证材料与历史抓包；`output/` 保存导出文件。升级前请从网页导出备份，并保留这两个目录。源码构建可使用 `docker compose up -d --build`。
 
@@ -180,7 +180,7 @@ UIOS 会话凭据仅保存于本地 `data/uios-session.secret`（0600），不�
 python -m pip install --require-hashes -r requirements-dev.lock
 python -m pytest -q
 node --test tests/settings-queue.test.cjs
-python tools/check_release.py --tag v1.4.1
+python tools/check_release.py --tag v1.4.2
 ```
 
 推送版本标签后，GitHub Actions 对同一提交运行 Linux/macOS 回归、amd64/arm64 构建和运行检查，生成 SBOM 并扫描可修复的 HIGH/CRITICAL 漏洞，通过后发布至 Docker Hub 和 GHCR。运行依赖带哈希锁定，基础镜像固定 digest。发布凭据使用 GitHub Secrets `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`。
@@ -191,7 +191,8 @@ python tools/check_release.py --tag v1.4.1
 
 | 版本 | 更新摘要 |
 | --- | --- |
-| **1.4.1（稳定版）** | 新增手动回看解码验证、可选定时抽测、RTSP 跳转与路由诊断、频道验证状态。UIOS 分别记录节目回看与直播时移。 |
+| **1.4.2** | 更新镜像中的 Kerberos 库、musl 和 zlib，修复双架构镜像安全扫描。 |
+| 1.4.1 | 新增手动回看解码验证、可选定时抽测、RTSP 跳转与路由诊断、频道验证状态。UIOS 分别记录节目回看与直播时移。 |
 | 1.4.0 | 改善手机认证、订阅与回看设置；常用订阅收敛为两个入口；新增华为／电信 UDP/RTCP FCC 请求识别并明确无 FCC 时的组播播放与补抓步骤；UIOS 显示实际会话状态并隐藏不适用密钥字段；统一静态导出布局。 |
 | 1.3.10 | 增加北京联通 UIOS 回看／时移动态取链、IPTV 网口与 RTP/AVP/UDP 适配；修复订阅重复时区偏移；认证及续租恢复已捕获服务器的主机路由；含 HTTP 音视频的大抓包保留资源上限并继续解析控制流。 |
 | 1.3.9 | 纳入 1.3.8-test 的外部抓包导入；修复 gzip 频道响应导致的 FCC 预检误报；外部导入与离线解析上限提高至 512 MiB，实时抓包在约 256 MiB 停止。 |

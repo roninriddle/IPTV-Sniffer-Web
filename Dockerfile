@@ -16,7 +16,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PROBE_SIZE_BYTES=8000000 \
     PROBE_BUFFER_SIZE=131072
 
-RUN apk add --no-cache \
+# Apply security fixes even when the pinned base already contains older libraries.
+RUN apk add --no-cache --upgrade \
+      'krb5-libs>=1.22.3-r0' \
+      'musl>=1.2.6-r3' \
+      'musl-utils>=1.2.6-r3' \
+      'zlib>=1.3.2-r1' \
       tcpdump \
       iproute2 \
       ffmpeg \
