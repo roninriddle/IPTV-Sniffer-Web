@@ -72,13 +72,19 @@ from services.snapshot_service import SnapshotService
 from services.diagnostic_service import playback_evidence, diagnostic_verdict
 from services import subscription_service
 from services.catchup_scheduler import CatchupScheduler
+from services.catchup_verification import (
+    CatchupVerificationStore, SAMPLE_BYTES, SAMPLE_SECONDS, playseek_for, route_interface,
+    source_identity, verify_frames,
+)
 from services.io_limits import validate_http_url, HttpOnlyRedirects, read_bounded, gunzip_bounded, MAX_HTTP_BYTES, MAX_OFFLINE_PCAP_BYTES
 from urllib.request import build_opener
 from services.media_task_service import ProcessTail
 from utils import with_playseek, valid_playseek
 from services.backup_service import RestoreTransaction, STORAGE_LOCK, validate_modules, restore_modules
 from services.rtsp_catchup_service import CombinedRtspUdpSession, RtspCatchupError
-from services.uios_catchup_service import resolve_playback_url, validate_session, UiosCatchupError
+from services.uios_catchup_service import (
+    recent_programmes as recent_uios_programmes, resolve_playback_url, validate_session, UiosCatchupError,
+)
 from services.stb_discovery_service import StbDiscoveryService
 from services.storage_service import ChannelSnapshotStore, ChannelStore, DiscoveryStore, FccStore, LocalSecretStore, OperatorChannelStore, SettingsStore, StbTokenStore, SubscriptionStore
 from utils import channel_group_key, channel_primary_score, channel_variant_key, classify_channel_name, natural_key, normalize_channel_name_for_group, redact_sensitive_text, valid_ip_or_host, valid_ipv4_multicast
@@ -203,6 +209,8 @@ _catchup_auto_state: dict[str, Any] = {
 }
 _catchup_auto_thread_started = False
 catchup_scheduler = CatchupScheduler(_catchup_auto_state, _catchup_refresh_lock, DATA_DIR / "catchup_schedule.json")
+catchup_verifications = CatchupVerificationStore(DATA_DIR / "catchup_verification.json")
+_catchup_verification_lock = threading.Lock()
 _CATCHUP_FFMPEG_START_TIMEOUT_SECONDS = 15
 _CATCHUP_FFMPEG_READ_TIMEOUT_MICROSECONDS = 15_000_000
 _STABLE_CHANNEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
@@ -1315,6 +1323,8 @@ def api_channels():
     catalog = _stable_channel_catalog()
     candidate_ids = set(_subscription_candidate_ids(catalog))
     stable_by_key = {str(item["row"].get("key") or ""): stable_id for stable_id, item in catalog.items()}
+    checks = catchup_verifications.load()
+    uios = bool(token_store.load_uios_session())
     for row in rows:
         stable_id = stable_by_key.get(str(row.get("key") or "")) or _stable_channel_id(row)
         row["stable_id"] = stable_id
@@ -1322,6 +1332,10 @@ def api_channels():
         row["source_state"] = "current" if str(row.get("key") or "") in stable_by_key else "historical"
         operator = catalog.get(stable_id, {}).get("operator", {})
         row["has_catchup"] = bool(operator.get("backtv_url"))
+        if row["has_catchup"] and row["source_state"] == "current":
+            identity = source_identity(catalog[stable_id], uios)
+            row["catchup_verification"] = checks.get(f"{stable_id}:{identity}", {})
+            row["catchup_modes"] = ["replay", "timeshift"] if uios else ["replay"]
         row["has_timeshift"] = bool(operator.get("time_shift") or _operator_time_shift_minutes(operator))
         row["has_fcc"] = bool(str(row.get("fcc_ip") or "").strip() and row.get("fcc_port"))
     seen = {cat: None for cat in CATEGORY_OPTIONS}
@@ -2665,18 +2679,18 @@ def hls_catchup(hls_key: str):
         raise
 
 
-def _hls_catchup_response(hls_key: str, lease):
+def _hls_catchup_response(hls_key: str, lease, *, playseek=None, trace=None, mode=None, entry=None, uios=None):
     parsed = HlsService.parse_key(hls_key)
     if not parsed:
         return ("", 404)
     host, port = parsed
     if not valid_ipv4_multicast(host):
         return ("", 404)
-    playseek = request.args.get("playseek", "").strip()
+    if playseek is None:
+        playseek = request.args.get("playseek", "").strip()
     if not valid_playseek(playseek):
         return api_error("playseek 需为有效且结束晚于开始的 UTC 时间段：YYYYMMDDHHmmss-YYYYMMDDHHmmss", 400)
-    op_channels = operator_channel_store.load()
-    ch_info = op_channels.get(f"{host}:{port}") or {}
+    ch_info = entry["operator"] if entry else operator_channel_store.load().get(f"{host}:{port}") or {}
     backtv = str(ch_info.get("backtv_url", "") or "").strip()
     if not backtv:
         return api_error("该频道无回看地址", 404)
@@ -2690,21 +2704,29 @@ def _hls_catchup_response(hls_key: str, lease):
         return api_error("回看地址仅支持有效的 RTSP／HTTP(S) 网络地址", 400)
     settings = settings_store.load()
     user_agent = str(settings.get("epg_user_agent") or "").strip()
-    uios = token_store.load_uios_session()
+    if uios is None:
+        uios = token_store.load_uios_session()
     candidates = _catchup_rtsp_candidates(backtv, playseek)
     session_options = {}
     if uios:
         try:
+            verification = {"mode": mode, "trace": trace} if trace is not None else {}
             dynamic_url = resolve_playback_url(
                 uios, ch_info, playseek,
                 str(settings.get("media_interface") or settings.get("interface") or ""),
+                **verification,
             )
         except UiosCatchupError as exc:
+            if trace is not None and trace["stage"] == "session":
+                trace["session"] = "failed"
             return api_error(str(exc), 502, catchup_diagnostic="uios_authorization_failed")
         candidates = [("uios_dynamic", dynamic_url)]
         user_agent = "Lavf56.40.101"
         session_options = {"interface": str(settings.get("media_interface") or settings.get("interface") or ""),
                            "transport_profile": "uios"}
+    if trace is not None:
+        deadline = time.monotonic() + 18
+        session_options.update(trace=trace, deadline=deadline, timeout_seconds=6)
     last_start_error = "回看上游未返回媒体数据"
     last_diagnostic = "rtsp_no_media"
     # HWCU's media server requires the STB's four MP2T transport alternatives
@@ -2714,9 +2736,11 @@ def _hls_catchup_response(hls_key: str, lease):
     for url_mode, rtsp_url in candidates:
         if lease.cancel_requested:
             return api_error("回看任务已取消", 409)
-        session = CombinedRtspUdpSession(rtsp_url, user_agent, **session_options)
-        lease.attach(session.close)
         try:
+            if trace is not None:
+                trace.update(stage="rtsp_connect", transport="rtsp", control_ok=None)
+            session = CombinedRtspUdpSession(rtsp_url, user_agent, **session_options)
+            lease.attach(session.close)
             first_chunk = session.open()
         except RtspCatchupError as exc:
             last_diagnostic = exc.category
@@ -2724,6 +2748,8 @@ def _hls_catchup_response(hls_key: str, lease):
                 f"catchup combined-rtsp [{hls_key}] mode={url_mode} diagnostic={last_diagnostic}"
             )
             continue
+        if trace is not None:
+            session.deadline = min(deadline, time.monotonic() + SAMPLE_SECONDS)
         resp = Response(session.iter_payloads(first_chunk), mimetype="video/mp2t")
         resp.headers["Access-Control-Allow-Origin"] = "*"
         resp.headers["Cache-Control"] = "no-cache"
@@ -2744,6 +2770,11 @@ def _hls_catchup_response(hls_key: str, lease):
         for transport in ("udp+tcp", "auto", "tcp", "udp"):
             if lease.cancel_requested:
                 return api_error("回看任务已取消", 409)
+            if trace is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return api_error(last_start_error, 504, catchup_diagnostic=last_diagnostic)
+                trace.update(stage="ffmpeg", transport="ffmpeg", control_ok=None)
             ffmpeg_command = [
                 "ffmpeg", "-protocol_whitelist", "rtsp,rtp,udp,tcp,http,https,tls",
                 "-rw_timeout", str(_CATCHUP_FFMPEG_READ_TIMEOUT_MICROSECONDS),
@@ -2763,13 +2794,23 @@ def _hls_catchup_response(hls_key: str, lease):
             )
             proc._iptv_stderr = ProcessTail(proc.stderr)
             lease.attach(lambda proc=proc: _stop_catchup_ffmpeg(proc))
-            first_chunk, start_error = _wait_for_catchup_first_chunk(proc)
+            if trace is None:
+                first_chunk, start_error = _wait_for_catchup_first_chunk(proc)
+            else:
+                first_chunk, start_error = _wait_for_catchup_first_chunk(proc, min(remaining, 6))
             if not start_error:
                 def generate():
                     try:
                         yield first_chunk
+                        end = time.monotonic() + SAMPLE_SECONDS
                         while True:
-                            chunk = proc.stdout.read(65536)
+                            if trace is None:
+                                chunk = proc.stdout.read(65536)
+                            else:
+                                remaining = end - time.monotonic()
+                                if remaining <= 0 or not select.select([proc.stdout], [], [], remaining)[0]:
+                                    break
+                                chunk = os.read(proc.stdout.fileno(), 65536)
                             if not chunk:
                                 break
                             yield chunk
@@ -2793,6 +2834,164 @@ def _hls_catchup_response(hls_key: str, lease):
             break
 
     return api_error(last_start_error, 504, catchup_diagnostic=last_diagnostic)
+
+
+def _run_catchup_verification(stable_id, entry, uios, mode, start, end, source):
+    if not _catchup_verification_lock.acquire(blocking=False):
+        raise MediaCapacityError("已有回看验证正在运行，请稍后重试")
+    try:
+        row = entry["row"]
+        key = f"{row['host']}_{row['port']}"
+        lease = media_tasks.acquire("catchup", key)
+        trace = {"stage": "resolve", "session": "unverified", "media_received": False,
+                 "video_decoded": False, "audio_decoded": False, "control_ok": None}
+        sample = bytearray()
+        try:
+            with app.app_context():
+                response = app.make_response(_hls_catchup_response(
+                    key, lease, playseek=playseek_for(start, end), trace=trace, mode=mode, entry=entry, uios=uios,
+                ))
+                try:
+                    if response.status_code >= 400:
+                        error = response.get_json(silent=True) or {}
+                        trace["diagnostic"] = error.get("catchup_diagnostic") or "playback_unavailable"
+                        trace["detail"] = str(error.get("error") or "")
+                    else:
+                        trace["stage"] = "receive"
+                        deadline = time.monotonic() + SAMPLE_SECONDS
+                        for chunk in response.iter_encoded():
+                            sample.extend(chunk[:SAMPLE_BYTES - len(sample)])
+                            if len(sample) >= SAMPLE_BYTES or time.monotonic() >= deadline or lease.cancel_requested:
+                                break
+                finally:
+                    response.close()
+        except (OSError, ValueError):
+            trace["diagnostic"] = "media_io_failed"
+        finally:
+            lease.close()
+
+        if lease.cancel_requested:
+            return {"mode": mode, "stage": "cancelled", "checked_at": int(time.time())}
+        if sample:
+            trace.update(stage="decode", media_received=True)
+            video, audio, diagnostic = verify_frames(sample)
+            trace.update(stage="complete" if video else "decode", video_decoded=video,
+                         audio_decoded=audio, diagnostic=diagnostic)
+        peer = trace.pop("peer", "")
+        local = trace.pop("local_ip", "")
+        bound = trace.pop("bound_interface", "")
+        iface = bound if peer and bound else route_interface(peer or trace.get("media_host", ""), local, bound)
+        trace.update(mode=mode, start=start, end=end, checked_at=int(time.time()), source=source,
+                     route_interface=iface, sample_bytes=len(sample), channel_name=row["name"])
+        catchup_verifications.record(stable_id, source_identity(entry, uios), trace)
+        return trace
+    finally:
+        _catchup_verification_lock.release()
+
+
+def _catchup_epg_id(entry):
+    row = entry["row"]
+    match = (epg_service.match(row.get("name", "")) or {}) if not row.get("tvg_id") else {}
+    return str(row.get("tvg_id") or match.get("id") or "")
+
+
+def _catchup_programmes(settings, channel_ids, now):
+    if not settings.get("use_epg", True):
+        return {}
+    url = str(settings.get("epg_url") or "").strip()
+    return epg_service.recent_programmes(url, channel_ids - {""}, now)
+
+
+def _operator_catchup_programmes(settings, entry, uios, now):
+    interface = str(settings.get("media_interface") or settings.get("interface") or "")
+    try:
+        return recent_uios_programmes(uios, entry["operator"], interface, now)
+    except (UiosCatchupError, ValueError, TypeError, KeyError):
+        return []
+
+
+@app.get("/api/catchup/<stable_id>/programmes")
+def api_catchup_programmes(stable_id):
+    entry = _stable_channel_catalog().get(_valid_stable_channel_id(stable_id))
+    if not entry or not entry["operator"].get("backtv_url"):
+        return api_error("该频道没有当前回看地址", 404)
+    now = int(time.time())
+    settings = settings_store.load()
+    uios = token_store.load_uios_session()
+    programmes = _operator_catchup_programmes(settings, entry, uios, now) if uios else []
+    if programmes:
+        return api_success({"programmes": programmes, "now": now})
+    epg_id = _catchup_epg_id(entry)
+    try:
+        programmes = _catchup_programmes(settings, {epg_id}, now).get(epg_id, [])
+    except Exception:
+        return api_error("无法读取 XMLTV 节目单，可以手动输入节目时间", 502)
+    return api_success({"programmes": programmes, "now": now})
+
+
+@app.post("/api/catchup/<stable_id>/verify")
+def api_catchup_verify(stable_id):
+    entry = _stable_channel_catalog().get(_valid_stable_channel_id(stable_id))
+    if not entry or not entry["operator"].get("backtv_url"):
+        return api_error("该频道没有当前回看地址", 404)
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return api_error("需提交验证类型和节目起止时间", 400)
+    start, end = payload.get("start"), payload.get("end")
+    now = int(time.time())
+    if type(start) is not int or type(end) is not int or not now - 366 * 86400 <= start < end <= now:
+        return api_error("请选择已经播出的时段，结束必须晚于开始", 400)
+    uios = token_store.load_uios_session()
+    mode = payload.get("mode", "replay")
+    if mode not in ("replay", "timeshift") or (mode == "timeshift" and not uios):
+        return api_error("此频道不支持所选验证类型", 400)
+    if shutil.which("ffmpeg") is None:
+        return api_error("缺少 FFmpeg，无法验证解码", 503)
+    return api_success(_run_catchup_verification(stable_id, entry, uios, mode, start, end, "manual"))
+
+
+def _sample_catchup_after_refresh(settings):
+    if shutil.which("ffmpeg") is None:
+        return {"skipped": "缺少 FFmpeg"}
+    catalog = _stable_channel_catalog()
+    candidates = [(stable_id, catalog[stable_id]) for stable_id in _subscription_candidate_ids(catalog)
+                  if catalog[stable_id]["operator"].get("backtv_url")]
+    epg_ids = {stable_id: _catchup_epg_id(entry) for stable_id, entry in candidates}
+    now = int(time.time())
+    uios = token_store.load_uios_session()
+    try:
+        programmes = _catchup_programmes(settings, set(epg_ids.values()), now)
+    except Exception:
+        if not uios:
+            raise
+        programmes = {}
+    samples = {}
+    fallback = {}
+    for stable_id, entry in candidates:
+        row = entry["row"]
+        quality = f"{row['name']} {row.get('resolution_label', '')}"
+        is_4k = _safe_int(row.get("height")) >= 2160 or bool(re.search(r"4K|UHD|2160", quality, re.I))
+        fallback.setdefault(is_4k, (stable_id, entry))
+        programme = next((p for p in programmes.get(epg_ids[stable_id], ()) if p["end"] <= now), None)
+        if programme is not None:
+            samples.setdefault(is_4k, (stable_id, entry, programme))
+    if uios:
+        for is_4k, (stable_id, entry) in fallback.items():
+            if is_4k not in samples:
+                programmes = _operator_catchup_programmes(settings, entry, uios, now)
+                programme = next((p for p in programmes if p["end"] <= now), None)
+                if programme is not None:
+                    samples[is_4k] = (stable_id, entry, programme)
+    if not samples:
+        return {"skipped": "已订阅的回看频道缺少匹配的近期已播节目"}
+    results = []
+    for stable_id, entry, programme in samples.values():
+        try:
+            results.append(_run_catchup_verification(stable_id, entry, uios, "replay",
+                                                    programme["start"], programme["end"], "auto"))
+        except MediaCapacityError:
+            return {"results": results, "skipped": "媒体任务忙，等待下次刷新"}
+    return {"results": results}
 
 
 def _merged_stb_auth_info() -> dict[str, Any]:
@@ -2872,18 +3071,26 @@ def _refresh_backtv_with_state(settings: dict[str, Any], source: str) -> dict[st
         uios = token_store.load_uios_session()
         if uios:
             validate_session(uios, str(settings.get("media_interface") or interface))
-            return {"updated": 0, "total": len(operator_channel_store.load()),
-                    "profile": "bj_unicom_uios", "epg_host": urlsplit(uios["endpoint"]).netloc,
-                    "dynamic": True, "token_expiry_note": "播放时动态取链；登录会话失效后需重新捕获登录"}
-        if interface and str(settings.get("epg_auth_host") or "").startswith("10."):
-            snapshot = iptv_auth_service.snapshot(interface)
-            if not any(str(item.get("local") or "").startswith("10.") for item in snapshot.get("ipv4") or []):
-                raise ValueError(f"IPTV 接口 {interface} 尚未取得 IPTV 地址，请先在认证页执行一键认证")
-        import copy
-        op_channels = operator_channel_store.load()
-        expected = copy.deepcopy(op_channels)
-        result = refresh_backtv_urls(settings, op_channels, _effective_stb_auth_info(), logger)
-        operator_channel_store.save_if_unchanged(expected, op_channels)
+            result = {"updated": 0, "total": len(operator_channel_store.load()),
+                      "profile": "bj_unicom_uios", "epg_host": urlsplit(uios["endpoint"]).netloc,
+                      "dynamic": True, "session_validated": bool(uios.get("login")),
+                      "token_expiry_note": "播放时动态取链；登录会话失效后需重新捕获登录"}
+        else:
+            if interface and str(settings.get("epg_auth_host") or "").startswith("10."):
+                snapshot = iptv_auth_service.snapshot(interface)
+                if not any(str(item.get("local") or "").startswith("10.") for item in snapshot.get("ipv4") or []):
+                    raise ValueError(f"IPTV 接口 {interface} 尚未取得 IPTV 地址，请先在认证页执行一键认证")
+            import copy
+            op_channels = operator_channel_store.load()
+            expected = copy.deepcopy(op_channels)
+            result = refresh_backtv_urls(settings, op_channels, _effective_stb_auth_info(), logger)
+            operator_channel_store.save_if_unchanged(expected, op_channels)
+        if source == "auto" and settings.get("catchup_verify_after_refresh"):
+            try:
+                result["verification"] = _sample_catchup_after_refresh(settings)
+            except Exception as exc:
+                logger.warning(f"定时回看抽测未完成：{type(exc).__name__}")
+                result["verification"] = {"skipped": "无法完成抽测，请检查节目单或手动验证"}
         return result
     return catchup_scheduler.run(settings, source, refresh, redact_sensitive_text)
 

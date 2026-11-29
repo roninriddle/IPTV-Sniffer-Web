@@ -499,7 +499,7 @@
             <div class="form-grid" style="margin-bottom:4px">
               <label class="checkbox-label align-self-center" style="grid-column: 1 / -1">
                 <input type="checkbox" id="catchupEnabled">
-                启用回看 / 时移导出（仅对运营商频道表中带 TimeShift 与 backtv_url 的频道生效）
+                启用回看 / 时移导出（适用于有回看地址的频道）
               </label>
             </div>
             <div id="catchupSettingsBlock" style="display:none">
@@ -555,6 +555,10 @@
                   自动刷新间隔（小时）
                   <input id="catchupAutoRefreshHours" type="number" min="1" max="168" value="12">
                   <small>门户没有明确 token 有效期时，建议 6-12 小时；如果回看经常 403，再调短。</small>
+                </label>
+                <label class="checkbox-label align-self-center">
+                  <input type="checkbox" id="catchupVerifyAfterRefresh">
+                  定时刷新后抽测订阅中的普通频道和 4K 频道
                 </label>
                 <div id="catchupAutoRefreshStatus" class="result-box muted" style="grid-column: 1 / -1">自动刷新状态尚未加载。</div>
               </div>
@@ -631,6 +635,16 @@
               <button id="refreshBacktvBtn" class="secondary" type="button" style="display:none">刷新回看地址</button>
               <span id="exportSettingsSaveStatus" class="muted small"></span><button id="exportSettingsRetry" type="button" class="secondary" hidden>重试保存</button>
             </div>
+            <div class="section-subtitle" id="catchupVerifyPanel"><h3>回看验证</h3></div>
+            <div class="form-grid two-column-grid">
+              <label>频道<select id="catchupVerifyChannel"><option value="">请选择有回看地址的频道</option></select></label>
+              <label>验证类型<select id="catchupVerifyMode"><option value="replay">已播节目回看</option></select></label>
+              <label style="grid-column: 1 / -1">节目单<select id="catchupVerifyProgramme" disabled><option value="">手动输入时间</option></select></label>
+              <label>开始时间（北京时间）<input id="catchupVerifyStart" type="datetime-local" step="1"></label>
+              <label>结束时间（北京时间）<input id="catchupVerifyEnd" type="datetime-local" step="1"></label>
+            </div>
+            <div class="button-row"><button id="catchupVerifyBtn" class="secondary" type="button" disabled>验证回看</button></div>
+            <div id="catchupVerifyResult" class="result-box muted" role="status" aria-live="polite">选择节目或输入时间，检查回看是否能解码。</div>
             <div class="section-subtitle"><h3>静态导出</h3></div>
             <div class="form-grid compact-grid" style="margin-bottom: 8px">
               <label class="checkbox-label align-self-center" style="grid-column: 1 / -1">

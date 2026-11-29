@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import gzip
+import io
 import json
 import os
 import re
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.request import Request, build_opener
@@ -77,6 +79,7 @@ class EpgService:
         self._stop_event = threading.Event()
         self._auto_thread = None
         self._refresh_mutex = threading.Lock()
+        self._programme_xml = ("", 0.0, b"")
         self._last_attempt = {}
         self._cache: dict[str, Any] = {
             "url": "",
@@ -265,6 +268,7 @@ class EpgService:
             logos = self._fetch_logo_map(logo_url) if logo_url else []
             now = int(time.time())
             with self._lock:
+                self._programme_xml = (url, time.monotonic(), raw)
                 # _primary_url is set once (first source); subsequent refreshes don't displace it
                 if not self._primary_url:
                     self._primary_url = url
@@ -318,6 +322,50 @@ class EpgService:
         if url.lower().endswith(".gz") or data[:2] == b"\x1f\x8b":
             data = gunzip_bounded(data)
         return data
+
+    def recent_programmes(self, url, channel_ids, now):
+        """Read the last day and the current show from the active XMLTV source."""
+        if not url or not channel_ids:
+            return {}
+        with self._refresh_mutex:
+            cached_url, fetched_at, raw = self._programme_xml
+            if url != cached_url or time.monotonic() - fetched_at >= 300:
+                raw = self._fetch(url)
+                self._programme_xml = (url, time.monotonic(), raw)
+        parser = ElementTree.iterparse(io.BytesIO(raw), events=("start", "end"))
+        _, root = next(parser)
+        depth = 0
+        programmes = {}
+        for event, element in parser:
+            if event == "start":
+                depth += 1
+                continue
+            if depth == 1:
+                channel_id = element.get("channel")
+                if element.tag.rsplit("}", 1)[-1] == "programme" and channel_id in channel_ids:
+                    try:
+                        start, end = (self._xmltv_timestamp(element.get(field, "")) for field in ("start", "stop"))
+                    except ValueError:
+                        pass
+                    else:
+                        if start < end and now - 86400 <= start < now:
+                            title = next((child.text for child in element if child.tag.rsplit("}", 1)[-1] == "title"), "")
+                            entries = programmes.setdefault(channel_id, [])
+                            entries.append({"start": start, "end": end, "title": str(title or "未命名节目")[:160]})
+                            entries.sort(key=lambda programme: programme["start"], reverse=True)
+                            del entries[16:]
+                root.remove(element)
+            depth -= 1
+        return programmes
+
+    @staticmethod
+    def _xmltv_timestamp(value):
+        fields = value.split()
+        if len(fields) == 1 and re.fullmatch(r"\d{14}", fields[0]):
+            return int(datetime.strptime(fields[0], "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc).timestamp())
+        if len(fields) == 2 and re.fullmatch(r"\d{14} [+-]\d{4}", " ".join(fields)):
+            return int(datetime.strptime(" ".join(fields), "%Y%m%d%H%M%S %z").timestamp())
+        raise ValueError("unsupported XMLTV time")
 
     @staticmethod
     def _parse_xmltv(raw: bytes) -> list[dict[str, Any]]:

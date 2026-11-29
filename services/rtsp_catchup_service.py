@@ -29,12 +29,14 @@ class CombinedRtspUdpSession:
     """Open one STB-compatible RTSP session and expose MPEG-TS chunks."""
 
     def __init__(self, url: str, user_agent: str = "", timeout_seconds: float = 12.0,
-                 *, interface: str = "", transport_profile: str = "hwcu") -> None:
+                 *, interface: str = "", transport_profile: str = "hwcu", trace=None, deadline=None) -> None:
         self.url = self._validate_url(url)
         self.user_agent = self._clean_header(user_agent or "IPTV-Sniffer-Web")
         self.timeout_seconds = max(1.0, float(timeout_seconds))
         self.interface = interface
         self.transport_profile = transport_profile
+        self.trace = trace
+        self.deadline = deadline
         self.control: socket.socket | None = None
         self.rtp: socket.socket | None = None
         self.rtcp: socket.socket | None = None
@@ -91,13 +93,14 @@ class CombinedRtspUdpSession:
 
     def _connect(self, url: str) -> socket.socket:
         parsed = urlsplit(url)
+        timeout = self._timeout()
         try:
             if self.interface:
                 if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", self.interface):
                     raise RtspCatchupError("rtsp_interface_invalid")
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 try:
-                    sock.settimeout(self.timeout_seconds)
+                    sock.settimeout(timeout)
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, self.interface.encode() + b"\0")
                     sock.connect((parsed.hostname, parsed.port or 554))
                 except BaseException:
@@ -105,14 +108,27 @@ class CombinedRtspUdpSession:
                     raise
             else:
                 sock = socket.create_connection(
-                    (parsed.hostname, parsed.port or 554), timeout=self.timeout_seconds,
+                    (parsed.hostname, parsed.port or 554), timeout=timeout,
                 )
-            sock.settimeout(self.timeout_seconds)
+            sock.settimeout(timeout)
             return sock
         except socket.timeout as exc:
             raise RtspCatchupError("rtsp_timeout") from exc
         except OSError as exc:
             raise RtspCatchupError("rtsp_connection_failed") from exc
+
+    def _timeout(self):
+        if self.deadline is None:
+            return self.timeout_seconds
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise RtspCatchupError("rtsp_timeout")
+        return min(self.timeout_seconds, remaining)
+
+    def _recv(self, sock):
+        if self.deadline is not None:
+            sock.settimeout(self._timeout())
+        return sock.recv(65536)
 
     def _send(self, method: str, url: str, headers: dict[str, str]) -> None:
         if self.control is None:
@@ -121,6 +137,8 @@ class CombinedRtspUdpSession:
         lines = [f"{method} {self._validate_url(url)} RTSP/1.0", f"CSeq: {self._cseq}"]
         lines.extend(f"{name}: {self._clean_header(value)}" for name, value in headers.items())
         try:
+            if self.deadline is not None and method != "TEARDOWN":
+                self.control.settimeout(self._timeout())
             self.control.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
         except (UnicodeEncodeError, OSError) as exc:
             raise RtspCatchupError("rtsp_connection_failed") from exc
@@ -132,7 +150,7 @@ class CombinedRtspUdpSession:
             while b"\r\n\r\n" not in self._buffer:
                 if len(self._buffer) > 65536:
                     raise RtspCatchupError("rtsp_response_invalid")
-                chunk = self.control.recv(65536)
+                chunk = self._recv(self.control)
                 if not chunk:
                     raise RtspCatchupError("rtsp_connection_failed")
                 self._buffer += chunk
@@ -151,7 +169,7 @@ class CombinedRtspUdpSession:
             if length < 0 or length > 2_000_000:
                 raise RtspCatchupError("rtsp_response_invalid")
             while len(self._buffer) < length:
-                chunk = self.control.recv(65536)
+                chunk = self._recv(self.control)
                 if not chunk:
                     raise RtspCatchupError("rtsp_connection_failed")
                 self._buffer += chunk
@@ -238,7 +256,13 @@ class CombinedRtspUdpSession:
         current_url = self.url
         try:
             for redirects in range(4):
+                if self.trace is not None:
+                    self.trace.update(stage="rtsp_connect", media_host=urlsplit(current_url).hostname,
+                                      redirects=redirects, peer="", local_ip="", bound_interface=self.interface)
                 self._adopt_sockets(control=self._connect(current_url))
+                if self.trace is not None:
+                    self.trace.update(stage="rtsp_describe", peer=self.control.getpeername()[0],
+                                      local_ip=self.control.getsockname()[0])
                 self._buffer = b""
                 self._cseq = 0
                 self._send("DESCRIBE", current_url, {
@@ -272,6 +296,8 @@ class CombinedRtspUdpSession:
             }
             if self.transport_profile != "uios":
                 setup_headers["X-NAT_ADDRESS"] = f"{local_ip}:{local_control_port}"
+            if self.trace is not None:
+                self.trace["stage"] = "rtsp_setup"
             self._send("SETUP", setup_url, setup_headers)
             status, headers, _ = self._read_response()
             if status != 200:
@@ -285,6 +311,8 @@ class CombinedRtspUdpSession:
             self._keepalive_interval = max(1, min(1800, int(timeout.group(1)) / 2)) if timeout else 30
             if not self.session_id:
                 raise RtspCatchupError("rtsp_response_invalid")
+            if self.trace is not None:
+                self.trace["stage"] = "rtsp_play"
             self._send("PLAY", current_url, {
                 "Session": self.session_id,
                 "Range": "npt=0.000-",
@@ -294,6 +322,8 @@ class CombinedRtspUdpSession:
             if status != 200:
                 raise RtspCatchupError(self._status_category(status))
             self._keepalive_at = time.monotonic() + self._keepalive_interval
+            if self.trace is not None:
+                self.trace.update(stage="receive", control_ok=True)
             return self.read_payload()
         except AttributeError as exc:
             self.close()
@@ -341,6 +371,8 @@ class CombinedRtspUdpSession:
         rtp = self.rtp
         for _ in range(100):
             try:
+                if self.deadline is not None:
+                    rtp.settimeout(self._timeout())
                 packet, _ = rtp.recvfrom(65536)
             except socket.timeout as exc:
                 raise RtspCatchupError("rtsp_timeout") from exc

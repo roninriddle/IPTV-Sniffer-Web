@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "IPTV Sniffer Web"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 APP_DESCRIPTION = "IPTV 频道发现、订阅管理、回看与 rtp2httpd 播放统一工作台"
 GITHUB_REPO = "roninriddle/IPTV-Sniffer-Web"
 VERSION_CHECK_INTERVAL = 6 * 3600
@@ -91,6 +91,7 @@ DEFAULT_SETTINGS = {
     "catchup_days": 7,
     "catchup_auto_refresh_enabled": False,
     "catchup_auto_refresh_hours": 12,
+    "catchup_verify_after_refresh": False,
     "timeshift_host": "",
     "catchup_source_mode": "aptv",
     "catchup_source_template": "",

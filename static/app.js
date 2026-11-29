@@ -86,6 +86,7 @@ function formSettings() {
     catchup_days: Number($("catchupDays")?.value ?? 7),
     catchup_auto_refresh_enabled: $("catchupAutoRefreshEnabled")?.checked ?? false,
     catchup_auto_refresh_hours: Number($("catchupAutoRefreshHours")?.value ?? 12),
+    catchup_verify_after_refresh: $("catchupVerifyAfterRefresh")?.checked ?? false,
     timeshift_host: $("timeshiftHost")?.value.trim() || "",
     catchup_source_mode: document.querySelector('input[name="catchupSourceMode"]:checked')?.value || "aptv",
     catchup_source_template: $("catchupSourceTemplate")?.value.trim() || "",
@@ -291,8 +292,13 @@ function renderCatchupAutoRefreshStatus(data) {
   if (data.token_expires_at) parts.push(`门户 Cookie 过期：${formatDateTime(data.token_expires_at)}`);
   else if (data.token_expiry_note) parts.push(`有效期：${data.token_expiry_note}`);
   if (data.last_result) parts.push(data.last_result.dynamic
-    ? "最近会话检查成功，播放地址按需获取"
+    ? (data.last_result.session_validated ? "最近会话检查成功，播放地址按需获取" : "缺少登录记录，会话待播放验证")
     : `最近更新：${data.last_result.updated ?? 0}/${data.last_result.total ?? 0}，模式：${data.last_result.profile || "auto"}`);
+  const verification = data.last_result?.verification;
+  for (const sample of verification?.results || []) {
+    parts.push(`${sample.channel_name || "回看抽测"} ${sample.video_decoded ? "首帧通过" : catchupStageLabel(sample.stage)}`);
+  }
+  if (verification?.skipped) parts.push(`抽测未完成：${verification.skipped}`);
   if (data.last_error) parts.push(`最近错误：${data.last_error}`);
   box.textContent = parts.join("；");
   box.className = "result-box " + (data.last_error ? "warning" : (data.enabled ? "ok" : "muted"));
@@ -329,6 +335,7 @@ async function loadSettings() {
   $("catchupDays").value = data.catchup_days ?? 7;
   if ($("catchupAutoRefreshEnabled")) $("catchupAutoRefreshEnabled").checked = !!data.catchup_auto_refresh_enabled;
   if ($("catchupAutoRefreshHours")) $("catchupAutoRefreshHours").value = data.catchup_auto_refresh_hours ?? 12;
+  if ($("catchupVerifyAfterRefresh")) $("catchupVerifyAfterRefresh").checked = !!data.catchup_verify_after_refresh;
   if ($("timeshiftHost")) $("timeshiftHost").value = data.timeshift_host || "";
   const _csmEl = document.querySelector(`input[name="catchupSourceMode"][value="${data.catchup_source_mode || 'aptv'}"]`);
   if (_csmEl) _csmEl.checked = true;
@@ -473,6 +480,7 @@ async function loadChannelList() {
     renderChannelFilterTabs();
     syncSelectedChannelKeys();
     filterAndRenderChannelList();
+    renderCatchupChannelOptions();
   } catch (err) { console.warn("loadChannelList:", err.message); }
 }
 
@@ -572,7 +580,7 @@ function channelQuality(channel) {
 function hasCapability(channel, capability) {
   if (capability === "fcc") return Boolean(channel.has_fcc);
   if (capability === "catchup") return Boolean(channel.has_catchup);
-  if (capability === "timeshift") return Boolean(channel.has_timeshift);
+  if (capability === "timeshift") return Boolean(channel.has_timeshift || channel.catchup_modes?.includes("timeshift"));
   return channelQuality(channel) === "4K";
 }
 
@@ -678,8 +686,8 @@ function renderChannelList(channels) {
     const sourceDetails = provenance.map(source => `${source.pcap || ""} · ${source.parser || ""} v${source.parser_version || ""}`).join("\n");
     const capabilities = [
       ch.has_fcc ? '<span class="capability-badge">FCC</span>' : "",
-      ch.has_catchup ? '<span class="capability-badge">回看</span>' : "",
-      ch.has_timeshift ? '<span class="capability-badge">时移</span>' : "",
+      ch.has_catchup && ch.catchup_modes ? catchupBadge(ch, "replay") : "",
+      ch.catchup_modes?.includes("timeshift") ? catchupBadge(ch, "timeshift") : (ch.has_timeshift ? '<span class="capability-badge">时移</span>' : ""),
     ].filter(Boolean).join("") || '<span class="muted small">—</span>';
     return `
     <tr data-key="${escapeHtml(ch.key || "")}">
@@ -690,7 +698,7 @@ function renderChannelList(channels) {
       <td>${quality ? `<span class="quality-badge ${quality === "4K" ? "uhd" : ""}">${quality}</span>` : '<span class="muted small">—</span>'}</td>
       <td><div class="capability-list">${capabilities}</div></td>
       <td>${ch.subscription_candidate ? '<span class="badge hd">已订阅</span>' : '<span class="muted small">未订阅</span>'}</td>
-      <td><button class="secondary xs-btn channel-edit-btn" type="button" data-key="${escapeHtml(ch.key || "")}">编辑</button></td>
+      <td><button class="secondary xs-btn channel-edit-btn" type="button" data-key="${escapeHtml(ch.key || "")}">编辑</button>${ch.catchup_modes ? ` <button class="secondary xs-btn channel-catchup-btn" type="button" data-id="${escapeHtml(ch.stable_id)}">验证</button>` : ""}</td>
     </tr>`;
   }).join("");
   tbody.querySelectorAll(".cl-check").forEach((cb) => {
@@ -701,6 +709,16 @@ function renderChannelList(channels) {
   });
   tbody.querySelectorAll(".channel-edit-btn").forEach((btn) => {
     btn.addEventListener("click", () => openChannelEdit(btn.dataset.key || ""));
+  });
+  tbody.querySelectorAll(".channel-catchup-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      showChannelListSection("export");
+      if (!$("catchupVerifyChannel").disabled) {
+        $("catchupVerifyChannel").value = btn.dataset.id;
+        loadCatchupProgrammes();
+      }
+      $("catchupVerifyPanel").scrollIntoView({block: "start"});
+    });
   });
   refreshChannelSelectionControls();
 }
@@ -818,6 +836,7 @@ function collectExportSettings() {
     catchup_days: Number($("catchupDays")?.value ?? 7),
     catchup_auto_refresh_enabled: $("catchupAutoRefreshEnabled")?.checked ?? false,
     catchup_auto_refresh_hours: Number($("catchupAutoRefreshHours")?.value ?? 12),
+    catchup_verify_after_refresh: $("catchupVerifyAfterRefresh")?.checked ?? false,
     timeshift_host: $("timeshiftHost")?.value.trim() || "",
     catchup_source_mode: document.querySelector('input[name="catchupSourceMode"]:checked')?.value || "aptv",
     catchup_source_template: $("catchupSourceTemplate")?.value.trim() || "",
@@ -872,7 +891,7 @@ const EXPORT_SETTINGS_TEXT_INPUT_IDS = [
   "epgStbType", "epgStbVersion", "epgSoftwareVersion", "epgUserAgent", "epgAccessUserName", "catchupAutoRefreshHours",
 ];
 const EXPORT_SETTINGS_IMMEDIATE_IDS = [
-  "pathMode", "fccType", "catchupEnabled", "catchupAutoRefreshEnabled",
+  "pathMode", "fccType", "catchupEnabled", "catchupAutoRefreshEnabled", "catchupVerifyAfterRefresh",
   "epgAuthProfile", "epgCryptoMode", "epgDesPadding", "preExportHealthCheck",
 ];
 EXPORT_SETTINGS_TEXT_INPUT_IDS.forEach((id) => $(id)?.addEventListener("input", scheduleExportSettingsSave));
@@ -1994,6 +2013,138 @@ $("catchupEnabled")?.addEventListener("change", function() {
   loadCatchupAutoRefreshStatus().catch(() => {});
 });
 
+function catchupStageLabel(stage) {
+  return ({session: "登录会话", resolve: "获取回看地址", rtsp_connect: "连接媒体服务器",
+    rtsp_describe: "RTSP DESCRIBE", rtsp_setup: "RTSP SETUP", rtsp_play: "RTSP PLAY",
+    ffmpeg: "FFmpeg 收流", receive: "接收媒体", decode: "解码首帧", complete: "验证通过",
+    cancelled: "已取消"})[stage] || "回看验证";
+}
+
+function catchupBadge(channel, mode) {
+  const check = channel.catchup_verification?.[mode];
+  const label = mode === "timeshift" ? "时移" : "回看";
+  const status = check ? (check.video_decoded ? "已验证" : "验证失败") : "待测";
+  const kind = check ? (check.video_decoded ? "verified" : "failed") : "";
+  const checkedAt = check?.checked_at ? ` ${formatDateTime(check.checked_at)} · ${catchupStageLabel(check.stage)}` : "";
+  return `<span class="capability-badge ${kind}" title="${escapeHtml(label + status + checkedAt)}">${label}${status}</span>`;
+}
+
+const catchupModeLabels = {replay: "已播节目回看", timeshift: "直播时移"};
+let catchupProgrammes = [];
+let catchupProgrammesRequest = 0;
+
+function renderCatchupChannelOptions() {
+  const select = $("catchupVerifyChannel");
+  const selected = select.value;
+  const channels = (state.channelList || []).filter(channel => channel.catchup_modes?.length);
+  select.replaceChildren(new Option(channels.length ? "请选择频道" : "暂无有回看地址的频道", ""),
+    ..._sortChannels(channels).map(channel => new Option(channel.name, channel.stable_id)));
+  if (channels.some(channel => channel.stable_id === selected)) select.value = selected;
+  else if (selected) loadCatchupProgrammes();
+}
+
+function beijingInputTime(seconds) {
+  return new Date((seconds + 8 * 3600) * 1000).toISOString().slice(0, 19);
+}
+
+async function loadCatchupProgrammes(preserveMode = false) {
+  const serial = ++catchupProgrammesRequest;
+  const id = $("catchupVerifyChannel").value;
+  const channel = (state.channelList || []).find(item => item.stable_id === id && item.catchup_modes?.length);
+  const modeSelect = $("catchupVerifyMode");
+  const programmeSelect = $("catchupVerifyProgramme");
+  const selectedMode = modeSelect.value;
+  const modes = channel?.catchup_modes || ["replay"];
+  modeSelect.replaceChildren(...modes.map(mode => new Option(catchupModeLabels[mode], mode)));
+  if (preserveMode && modes.includes(selectedMode)) modeSelect.value = selectedMode;
+  const mode = modeSelect.value;
+  const button = $("catchupVerifyBtn");
+  const result = $("catchupVerifyResult");
+  const previous = channel?.catchup_verification?.[mode];
+  result.textContent = previous ? catchupResultText(previous) : "选择节目或输入时间，检查回看是否能解码。";
+  result.className = "result-box " + (previous ? (previous.video_decoded ? "ok" : "warning") : "muted");
+  $("catchupVerifyStart").value = "";
+  $("catchupVerifyEnd").value = "";
+  button.disabled = !channel;
+  catchupProgrammes = [];
+  programmeSelect.disabled = true;
+  programmeSelect.replaceChildren(new Option(channel ? "正在读取节目单…" : "手动输入时间", ""));
+  if (!channel) return;
+  try {
+    const data = await requestJson(`/api/catchup/${encodeURIComponent(id)}/programmes`);
+    if (serial !== catchupProgrammesRequest) return;
+    catchupProgrammes = (data.programmes || [])
+      .filter(programme => mode === "timeshift" ? programme.end > data.now : programme.end <= data.now)
+      .map(programme => ({...programme, end: Math.min(programme.end, data.now)}));
+    programmeSelect.replaceChildren(new Option(catchupProgrammes.length ? "手动输入时间" : "无匹配节目，请手动输入时间", ""),
+      ...catchupProgrammes.map((p, i) => new Option(`${beijingInputTime(p.start).slice(5, 16).replace("T", " ")} ${p.title}`, String(i))));
+    programmeSelect.disabled = !catchupProgrammes.length || button.dataset.running === "true";
+  } catch {
+    if (serial === catchupProgrammesRequest) programmeSelect.replaceChildren(new Option("节目单不可用，请手动输入时间", ""));
+  }
+}
+
+function catchupResultText(check) {
+  if (check.stage === "cancelled") return "验证已取消。";
+  const parts = [
+    `${check.channel_name || ""} ${catchupModeLabels[check.mode] || "回看"} · ${formatDateTime(check.checked_at)}`.trim(),
+    `结果 ${check.video_decoded ? "首帧解码通过" : catchupStageLabel(check.stage) + "未通过"}`,
+    `会话 ${{validated: "已验证", failed: "验证失败"}[check.session] || "未单独验证"} · RTSP 握手 ${check.control_ok ? "通过" : "未确认"}`,
+    `媒体 ${check.media_received ? `已收 ${Math.ceil(check.sample_bytes / 1024)} KiB` : "未收到"} · 视频首帧 ${check.video_decoded ? "已解码" : "未解码"} · 音频 ${check.audio_decoded ? "已解码" : "未确认"}`,
+  ];
+  if (check.media_host) {
+    const path = check.transport === "ffmpeg" ? "RTSP 尝试" : "RTSP";
+    parts.push(`${path} · ${check.redirects ?? 0} 次跳转 · 媒体主机 ${check.media_host} · 路由出口 ${check.route_interface || "未确认"}`);
+  }
+  if (check.diagnostic) parts.push(`诊断 ${check.diagnostic}`);
+  if (check.detail) parts.push(check.detail);
+  return parts.join("\n");
+}
+
+$("catchupVerifyChannel")?.addEventListener("change", () => loadCatchupProgrammes());
+$("catchupVerifyMode")?.addEventListener("change", () => loadCatchupProgrammes(true));
+$("catchupVerifyProgramme")?.addEventListener("change", function () {
+  const programme = this.value === "" ? null : catchupProgrammes[Number(this.value)];
+  $("catchupVerifyStart").value = programme ? beijingInputTime(programme.start) : "";
+  $("catchupVerifyEnd").value = programme ? beijingInputTime(programme.end) : "";
+});
+$("catchupVerifyBtn")?.addEventListener("click", async function () {
+  const result = $("catchupVerifyResult");
+  const channel = $("catchupVerifyChannel");
+  const mode = $("catchupVerifyMode");
+  const programme = $("catchupVerifyProgramme");
+  const from = $("catchupVerifyStart");
+  const to = $("catchupVerifyEnd");
+  const start = Date.parse(`${from.value}+08:00`) / 1000;
+  const end = Date.parse(`${to.value}+08:00`) / 1000;
+  if (!(start < end)) {
+    result.textContent = "请选择节目，或输入有效的开始和结束时间。";
+    result.className = "result-box warning";
+    return;
+  }
+  const controls = [this, channel, mode, programme, from, to];
+  controls.forEach(control => { control.disabled = true; });
+  this.dataset.running = "true";
+  result.textContent = "正在连接回看并检查解码…";
+  result.className = "result-box muted";
+  try {
+    const data = await requestJson(`/api/catchup/${encodeURIComponent(channel.value)}/verify`, {
+      method: "POST", body: JSON.stringify({mode: mode.value, start, end}),
+    });
+    result.textContent = catchupResultText(data);
+    result.className = "result-box " + (data.video_decoded ? "ok" : "warning");
+    await loadChannelList();
+  } catch (error) {
+    result.textContent = error.message;
+    result.className = "result-box error";
+  } finally {
+    this.dataset.running = "false";
+    controls.forEach(control => { control.disabled = false; });
+    this.disabled = !channel.value;
+    programme.disabled = !catchupProgrammes.length;
+  }
+});
+
 $("refreshBacktvBtn")?.addEventListener("click", async () => {
   const btn = $("refreshBacktvBtn");
   const orig = btn.textContent;
@@ -2015,7 +2166,7 @@ $("refreshBacktvBtn")?.addEventListener("click", async () => {
       epg_user_agent: $("epgUserAgent")?.value.trim() || "",
       epg_access_user_name: $("epgAccessUserName")?.value.trim() || "",
     })});
-    alert(result.dynamic ? "北京联通回看会话已验证，播放时会自动获取有效地址。" :
+    alert(result.dynamic ? (result.session_validated ? "北京联通回看会话已验证，播放时会按需取链。" : "缺少机顶盒登录记录，请用回看验证检查能否播放。") :
       `回看地址刷新完成：更新 ${result.updated} / ${result.total} 个频道（EPG：${result.epg_host}，模式：${result.profile || "auto"}）`);
     await loadCatchupAutoRefreshStatus();
   } catch (err) {

@@ -85,6 +85,8 @@ body {
 .quality-badge.uhd { background: #f3eaff; color: #6b2fb3; }
 .capability-list { display: flex; gap: 4px; flex-wrap: wrap; }
 .capability-badge { background: #edf1f5; color: #384152; }
+.capability-badge.verified { background: #e0f5e9; color: #145c3a; }
+.capability-badge.failed { background: #fff1f2; color: #881337; }
 .selection-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 10px 0; padding: 10px 12px; border: 1px solid #cbd8ff; border-radius: 8px; background: #f5f8ff; }
 .bulk-more { position: relative; }
 .bulk-more summary { min-height: 34px; padding: 0 12px; display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 7px; background: #fff; cursor: pointer; font-weight: 650; }

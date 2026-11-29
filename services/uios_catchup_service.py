@@ -148,7 +148,37 @@ def _request_json(url, body=None, *, authorization="", user_agent="", interface=
         conn.close()
 
 
-def resolve_playback_url(session, channel, playseek, interface="", request_json=None, *, now=None):
+def _daily_programmes(base, channel_id, day, request_json, interface):
+    schedule = request_json(f"{base}/schedules/{channel_id}_{day:%Y%m%d}.json", interface=interface)
+    programmes = []
+    for item in schedule.get("schedules", []):
+        try:
+            begin, end = (datetime.strptime(item[field], "%Y-%m-%d %H:%M:%S").replace(tzinfo=LOCAL_TIME)
+                          for field in ("starttime", "endtime"))
+        except (ValueError, TypeError, KeyError):
+            continue
+        if begin < end:
+            programmes.append({"start": int(begin.timestamp()), "end": int(end.timestamp()),
+                               "title": str(item.get("name") or item.get("title") or "未命名节目")[:160],
+                               "id": str(item.get("code") or item.get("externalcode") or "")})
+    return programmes
+
+
+def recent_programmes(session, channel, interface, now):
+    base = session.get("schedule_base")
+    channel_id = str(channel.get("channel_id") or "")
+    if not base or not re.fullmatch(r"[A-Za-z0-9._-]{1,96}", channel_id):
+        return []
+    programmes = _daily_programmes(base, channel_id, datetime.fromtimestamp(now, LOCAL_TIME), _request_json, interface)
+    if not any(programme["end"] <= now for programme in programmes):
+        programmes += _daily_programmes(base, channel_id, datetime.fromtimestamp(now - 86400, LOCAL_TIME),
+                                         _request_json, interface)
+    recent = ({key: p[key] for key in ("start", "end", "title")} for p in programmes
+              if now - 86400 <= p["start"] < now and (p["id"] or p["end"] > now))
+    return sorted(recent, key=lambda p: p["start"], reverse=True)[:16]
+
+
+def resolve_playback_url(session, channel, playseek, interface="", request_json=None, *, now=None, mode=None, trace=None):
     """Resolve a fresh lookback URL using schedule IDs, or a live timeshift URL."""
     if not valid_playseek(playseek):
         raise UiosCatchupError("回看时间段无效")
@@ -163,25 +193,28 @@ def resolve_playback_url(session, channel, playseek, interface="", request_json=
     endpoint = session["endpoint"]
     options = {"authorization": session["authorization"], "user_agent": session.get("user_agent", ""), "interface": interface}
     # The captured EPG index binds this token to the UIOS application session.
+    if trace is not None:
+        trace["stage"] = "session"
     validate_session(session, interface, request_json)
+    if trace is not None:
+        trace["session"] = "validated" if session.get("login") else "unverified"
+        trace["stage"] = "resolve"
     program_id = ""
     base = session.get("schedule_base", "")
-    if base:
+    if base and mode != "timeshift":
         try:
-            schedule = request_json(f"{base}/schedules/{channel_id}_{start:%Y%m%d}.json", interface=interface)
-            for item in schedule.get("schedules", []):
-                begin = datetime.strptime(item["starttime"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=LOCAL_TIME)
-                finish = datetime.strptime(item["endtime"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=LOCAL_TIME)
-                # An ongoing programme has no complete TVOD recording yet.
-                # Use PLTV for seeking behind live until the programme ends.
-                if begin <= start < finish and finish <= now:
-                    program_id = str(item.get("code") or item.get("externalcode") or "")
+            for programme in _daily_programmes(base, channel_id, start, request_json, interface):
+                if programme["start"] <= start.timestamp() < programme["end"] <= now.timestamp():
+                    program_id = programme["id"]
                     break
         except (UiosCatchupError, ValueError, TypeError, KeyError):
             # Live timeshift remains available when the schedule service fails.
             pass
     attempts = [("lookback", program_id)] if program_id else []
-    attempts.append(("live", channel_id))
+    if mode == "replay" and not program_id:
+        raise UiosCatchupError("运营商节目单中未找到对应的已播节目")
+    if mode != "replay":
+        attempts.append(("live", channel_id))
     for kind, content_id in attempts:
         result = request_json(endpoint, {"ContentType": kind, "ContentID": content_id}, **options)
         if str(result.get("ResultCode", "0")) != "0":
@@ -192,6 +225,8 @@ def resolve_playback_url(session, channel, playseek, interface="", request_json=
             value = entry.get("playurl" if kind == "lookback" else "timeshifturl", "")
             parts = urlsplit(value)
             if parts.scheme == "rtsp" and parts.hostname and not any(c in value for c in "\r\n\0"):
+                if trace is not None:
+                    trace["session"] = "validated"
                 # Preserve every signature/authorization parameter. Only the
                 # requested time window is replaced after UTC-to-local conversion.
                 return with_playseek(value, local_seek)
