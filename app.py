@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import hmac
 import io
+import ipaddress
 import os
 import zlib
 import json
@@ -80,7 +82,11 @@ from services.io_limits import validate_http_url, HttpOnlyRedirects, read_bounde
 from urllib.request import build_opener
 from services.media_task_service import ProcessTail
 from utils import with_playseek, valid_playseek
-from services.backup_service import RestoreTransaction, STORAGE_LOCK, validate_modules, restore_modules
+from services.backup_service import (
+    AuthConflict, BackupReadError, RestoreTransaction, STORAGE_LOCK, auth_interfaces,
+    read_auth_backup, read_object,
+    validate_modules, restore_modules,
+)
 from services.rtsp_catchup_service import CombinedRtspUdpSession, RtspCatchupError
 from services.uios_catchup_service import (
     recent_programmes as recent_uios_programmes, resolve_playback_url, validate_session, UiosCatchupError,
@@ -90,6 +96,84 @@ from services.storage_service import ChannelSnapshotStore, ChannelStore, Discove
 from utils import channel_group_key, channel_primary_score, channel_variant_key, classify_channel_name, natural_key, normalize_channel_name_for_group, redact_sensitive_text, valid_ip_or_host, valid_ipv4_multicast
 
 app = Flask(__name__)
+app.config["ADMIN_PASSWORD_FILE"] = os.environ.get("IPTV_ADMIN_PASSWORD_FILE", "")
+
+# Only player-facing endpoints are public. New management routes inherit the guard.
+_PLAYER_ENDPOINTS = frozenset({
+    "playlist_best_subscription", "playlist_all_subscription", "playlist_hls_subscription",
+    "playlist_rtp2httpd_best", "playlist_rtp2httpd_all", "epg_subscription", "stable_live",
+    "stable_catchup", "hls_playlist", "hls_segment", "hls_catchup",
+})
+
+
+_LAN_NETWORKS = tuple(map(ipaddress.ip_network, (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "fe80::/10",
+)))
+
+
+def _lan_peer(address):
+    try:
+        peer = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped:
+        peer = peer.ipv4_mapped
+    return any(peer in network for network in _LAN_NETWORKS)
+
+
+@app.before_request
+def require_management_access():
+    if request.endpoint is None or request.endpoint in _PLAYER_ENDPOINTS:
+        return None
+    direct = not any(h in request.headers for h in ("Forwarded", "X-Forwarded-For", "X-Real-IP"))
+    local = (direct and request.remote_addr in {"127.0.0.1", "::1"}
+             and re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?", request.host.lower()))
+    if local and request.endpoint == "api_health":
+        return None
+    password_file = app.config["ADMIN_PASSWORD_FILE"]
+    if request.method not in {"GET", "HEAD", "OPTIONS"}:
+        origin = request.headers.get("Origin")
+        allowed_origins = {request.host_url.rstrip("/")}
+        if password_file:
+            # TLS-terminating reverse proxies must preserve the original Host.
+            allowed_origins.add("https://" + request.host)
+        if (request.headers.get("Sec-Fetch-Site") in {"cross-site", "same-site"}
+                or (origin is not None and origin not in allowed_origins)):
+            return api_error("管理操作需要同源请求", 403)
+    if not password_file:
+        if local or (direct and _lan_peer(request.remote_addr)):
+            return None
+        return api_error("未配置管理密码，仅允许本机或局域网直连管理端", 403)
+    try:
+        with open(password_file, "rb") as handle:
+            raw = handle.read(4097)
+        password = raw.rstrip(b"\r\n")
+        if not password or len(raw) > 4096 or b"\n" in password or b"\r" in password:
+            raise ValueError
+    except (OSError, ValueError):
+        return api_error("管理密码文件不可用", 503)
+    auth = request.authorization
+    if (auth and auth.type == "basic" and auth.username == "admin"
+            and hmac.compare_digest((auth.password or "").encode(), password)):
+        return None
+    response, _ = api_error("需要管理员登录", 401)
+    response.headers["WWW-Authenticate"] = 'Basic realm="IPTV Admin", charset="UTF-8"'
+    return response, 401
+
+
+@app.after_request
+def prevent_management_caching(response):
+    if request.endpoint not in _PLAYER_ENDPOINTS and request.endpoint != "static":
+        response.headers["Cache-Control"] = "no-store, max-age=0"
+        response.headers["X-Frame-Options"] = "SAMEORIGIN" if request.endpoint == "api_disaster_backup_export" else "DENY"
+    return response
+
+
+@app.errorhandler(BackupReadError)
+def backup_read_error(_error):
+    return api_error("本地数据损坏或无法读取，操作已中止，请检查文件和权限", 500)
+
+
 logger = AppLogger(LOG_FILE, LOG_MEMORY_LIMIT)
 settings_store = SettingsStore(SETTINGS_FILE)
 epg_key_store = LocalSecretStore(EPG_KEY_FILE)
@@ -158,7 +242,8 @@ def _public_settings(settings: dict[str, Any] | None = None) -> dict[str, Any]:
 
 def _backup_settings() -> dict[str, Any]:
     """Export non-secret settings; credentials require explicit opt-in."""
-    settings = _public_settings()
+    settings = settings_store.load(strict=True)
+    SettingsStore.validate_update(settings)
     for key in _CREDENTIAL_SETTING_KEYS:
         settings.pop(key, None)
     settings.pop("catchup_auth", None)
@@ -167,10 +252,13 @@ def _backup_settings() -> dict[str, Any]:
 
 def _backup_credentials() -> dict[str, str]:
     """Build the explicit sensitive portion of a portable backup."""
-    settings = settings_store.load()
+    settings = settings_store.load(strict=True)
+    key = read_object(epg_key_store.path, {}).get("epg_des3_key", "")
+    if not isinstance(key, str) or not isinstance(settings.get("iptv_password", ""), str):
+        raise BackupReadError
     return {
         "iptv_password": str(settings.get("iptv_password") or ""),
-        "epg_des3_key": epg_key_store.get_epg_key(),
+        "epg_des3_key": key.strip(),
     }
 
 
@@ -1555,6 +1643,7 @@ _DISASTER_MAX_FILES = 10_000
 _DISASTER_MAX_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024
 _DISASTER_PCAP_RE = re.compile(r"^pcaps/(stb-boot-[A-Za-z0-9._-]+\.pcap(?:ng)?)$")
 _DISASTER_MANIFEST_RE = re.compile(r"^metadata/(stb-boot-[A-Za-z0-9._-]+)\.manifest\.json$")
+_PRIVATE_MODULES = frozenset({"credentials", "operator_channels", "stb_token", "iptv_auth_backups"})
 _BACKUP_FILES: list[tuple[str, Path]] = [
     ("settings", SETTINGS_FILE),
     ("channels", CHANNELS_FILE),
@@ -1579,7 +1668,8 @@ def serialized_storage(function):
 
 @serialized_storage
 def _global_backup_payload(selected: list[str] | None = None) -> dict[str, Any]:
-    selected_keys = set(selected if selected is not None else [key for key, _ in _BACKUP_FILES])
+    selected_keys = (set(selected) if selected is not None
+                     else {key for key, _ in _BACKUP_FILES} - _PRIVATE_MODULES)
     payload: dict[str, Any] = {
         "schema_version": _BACKUP_VERSION,
         "_version": _BACKUP_VERSION,
@@ -1592,10 +1682,7 @@ def _global_backup_payload(selected: list[str] | None = None) -> dict[str, Any]:
         if key == "settings":
             payload[key] = _backup_settings()
             continue
-        try:
-            payload[key] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
-        except Exception:
-            payload[key] = None
+        payload[key] = read_object(path)
     if _CREDENTIAL_BACKUP_KEY in selected_keys:
         payload[_CREDENTIAL_BACKUP_KEY] = _backup_credentials()
     validate_modules(payload, [key for key, _ in _BACKUP_FILES])
@@ -1603,7 +1690,10 @@ def _global_backup_payload(selected: list[str] | None = None) -> dict[str, Any]:
 
 
 def _global_backup_response(selected: list[str] | None = None) -> Response:
-    payload = _global_backup_payload(selected)
+    try:
+        payload = _global_backup_payload(selected)
+    except ValueError:
+        raise BackupReadError from None
     body = json.dumps(payload, ensure_ascii=False, indent=2)
     return Response(
         body,
@@ -1617,7 +1707,9 @@ def _global_backup_response(selected: list[str] | None = None) -> Response:
 
 def _normalize_global_backup_payload(data: dict[str, Any]) -> dict[str, Any]:
     """Normalize legacy per-interface auth exports into the global backup schema."""
-    payload = data.get("backup") if isinstance(data.get("backup"), dict) else data
+    if not isinstance(data, dict):
+        raise ValueError("格式错误：备份内容必须是 JSON 对象")
+    payload = data.get("backup", data)
     if not isinstance(payload, dict):
         raise ValueError("格式错误：备份内容必须是 JSON 对象")
     if payload.get("_format") == "iptv-sniffer-channels":
@@ -1625,15 +1717,17 @@ def _normalize_global_backup_payload(data: dict[str, Any]) -> dict[str, Any]:
     legacy_iface = str(payload.get("interface") or "").strip()
     legacy_initial = payload.get("initial")
     if legacy_iface and isinstance(legacy_initial, dict) and "iptv_auth_backups" not in payload:
-        return {
+        normalized_legacy = {
             "schema_version": 1,
             "_version": 1,
             "_app_version": str(payload.get("_app_version") or ""),
             "_exported_at": str(payload.get("_exported_at") or ""),
             "iptv_auth_backups": {
-                "interfaces": {legacy_iface: {"initial": legacy_initial, "history": []}},
+                "interfaces": {legacy_iface: {"initial": legacy_initial}},
             },
         }
+        auth_interfaces(normalized_legacy["iptv_auth_backups"])
+        return normalized_legacy
     normalized = dict(payload)
     normalized["schema_version"] = normalized.get("schema_version", normalized.get("_version", 1))
     settings = normalized.get("settings")
@@ -1645,8 +1739,8 @@ def _normalize_global_backup_payload(data: dict[str, Any]) -> dict[str, Any]:
         credentials = dict(existing_credentials) if isinstance(existing_credentials, dict) else {}
         legacy_credentials_migrated = False
         for key in ("iptv_password", "epg_des3_key"):
-            if key in settings and key not in credentials:
-                credentials[key] = settings.pop(key)
+            if key in settings:
+                credentials.setdefault(key, settings.pop(key))
                 legacy_credentials_migrated = True
         settings.pop("epg_des3_key_configured", None)
         normalized["settings"] = settings
@@ -1664,16 +1758,16 @@ def _normalize_global_backup_payload(data: dict[str, Any]) -> dict[str, Any]:
 
 def _auth_backup_conflicts(payload: dict[str, Any]) -> list[str]:
     incoming = payload.get("iptv_auth_backups")
-    incoming_interfaces = incoming.get("interfaces") if isinstance(incoming, dict) else {}
-    existing_interfaces = iptv_auth_service._backup_data().get("interfaces", {})
-    if not isinstance(incoming_interfaces, dict) or not isinstance(existing_interfaces, dict):
+    if incoming is None:
         return []
-    return sorted(
-        iface for iface, entry in incoming_interfaces.items()
-        if isinstance(entry, dict) and entry.get("initial")
-        and isinstance(existing_interfaces.get(str(iface)), dict)
-        and existing_interfaces[str(iface)].get("initial")
-    )
+    path = dict(_BACKUP_FILES)["iptv_auth_backups"]
+    with STORAGE_LOCK:
+        return sorted(auth_interfaces(incoming).keys() & read_auth_backup(path)["interfaces"].keys())
+
+
+@app.errorhandler(AuthConflict)
+def auth_conflict_error(error):
+    return api_error("已有同名接口快照，请明确确认覆盖后再恢复", 409, auth_conflicts=error.interfaces)
 
 
 @serialized_storage
@@ -1682,19 +1776,16 @@ def _restore_global_backup_payload(
     selected_keys: list[str],
     *,
     overwrite_auth_backups: bool = False,
+    confirmed_interfaces: list[str] | None = None,
     transaction=None,
 ) -> dict[str, Any]:
     """Restore validated backup modules without ever echoing credential values."""
-    auth_conflicts = _auth_backup_conflicts(payload)
-    if "iptv_auth_backups" in selected_keys and auth_conflicts and not overwrite_auth_backups:
-        raise FileExistsError(
-            f"认证备份与本机接口快照冲突：{', '.join(auth_conflicts)}。请明确确认覆盖后再恢复。"
-        )
-    restored, skipped = restore_modules(
+    restored, skipped, auth_conflicts = restore_modules(
         payload, selected_keys, files=_BACKUP_FILES, root=DATA_DIR,
         settings_store=settings_store, epg_key_store=epg_key_store,
         credential_keys=_CREDENTIAL_SETTING_KEYS, validate_settings=SettingsStore.validate_update,
-        transaction=transaction,
+        transaction=transaction, overwrite_auth_backups=overwrite_auth_backups,
+        confirmed_interfaces=confirmed_interfaces,
     )
     if "operator_channels" in restored:
         operator_channel_store.invalidate()
@@ -1709,6 +1800,7 @@ def _restore_global_backup_payload(
         "restored": restored,
         "skipped": skipped,
         "selected": selected_keys,
+        "auth_conflicts_overwritten": auth_conflicts,
         "warnings": restore_warnings,
         "catchup_refresh_required": catchup_refresh_required,
     }
@@ -1741,11 +1833,11 @@ def _zip_write_file(zf: zipfile.ZipFile, name: str, path: Path, checksums: dict[
     checksums[name] = digest.hexdigest()
 
 
-def _deployment_recovery_manifest() -> dict[str, Any]:
-    settings = settings_store.load()
+def _deployment_recovery_manifest(backup: dict[str, Any]) -> dict[str, Any]:
+    settings = backup.get("settings") or {}
     interface = str(settings.get("interface") or "").strip()
     snapshot: dict[str, Any] | None = None
-    if interface:
+    if interface and backup.get("iptv_auth_backups"):
         try:
             snapshot = iptv_auth_service.snapshot(interface)
         except Exception:
@@ -1756,7 +1848,8 @@ def _deployment_recovery_manifest() -> dict[str, Any]:
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "container": {
             "network_mode": "host",
-            "required_capabilities": ["NET_ADMIN", "NET_RAW"],
+            "required_capabilities": ["NET_RAW"],
+            "authentication_helper_capability": "NET_ADMIN",
             "web_port_at_export": WEB_PORT,
             "data_dir": "/app/data",
             "output_dir": "/app/output",
@@ -1783,7 +1876,7 @@ def _disaster_readme() -> bytes:
         "contain authentication traffic. Store this ZIP only in a trusted private location.\n\n"
         "Restore order:\n"
         "1. Install the same or a compatible application image.\n"
-        "2. Use host networking and grant NET_ADMIN + NET_RAW.\n"
+        "2. Use host networking with NET_RAW. Add NET_ADMIN only for authentication or route management.\n"
         "3. Keep the dedicated IPTV interface unmanaged by NetworkManager and restore required routes.\n"
         "4. Import this ZIP from the management page.\n"
         "5. Apply normal IPTV authentication and refresh catchup once.\n\n"
@@ -1810,6 +1903,8 @@ def _disaster_archive_targets(zf: zipfile.ZipFile) -> dict[str, Path]:
                 raise ValueError("未配置 STB 抓包归档目录")
             stem = manifest_match.group(1)
             targets[info.filename] = Path(stb_discovery_service.archive_dir) / f"{stem}.artifacts" / "manifest.json"
+    if any(target.resolve() != target.absolute() for target in targets.values()):
+        raise ValueError("无法恢复到链接路径")
     manifest_bases = {
         match.group(1)
         for info in zf.infolist()
@@ -1954,22 +2049,32 @@ def api_backup_import():
         payload = _normalize_global_backup_payload(data)
     except ValueError as exc:
         return api_error(str(exc))
-    selected = data.get("modules") if isinstance(data.get("modules"), list) else None
+    selected = data.get("modules")
+    if "modules" in data and not isinstance(selected, list):
+        return api_error("modules 必须是数组")
     known = {key for key, _ in _BACKUP_FILES} | {_CREDENTIAL_BACKUP_KEY}
     if selected is None:
-        selected_keys = [key for key, _ in _BACKUP_FILES]
+        # Legacy single-interface files did not have a module selector.
+        source = data.get("backup", data)
+        if source.get("interface") and isinstance(source.get("initial"), dict):
+            selected_keys = ["iptv_auth_backups"]
+        else:
+            selected_keys = [key for key, _ in _BACKUP_FILES if key not in _PRIVATE_MODULES]
     else:
         selected_keys = [str(key) for key in selected if str(key) in known]
         if not selected_keys:
             return api_error("请至少选择一个要恢复的模块", 400)
-    auth_conflicts = _auth_backup_conflicts(payload)
-    if "iptv_auth_backups" in selected_keys and auth_conflicts and not bool(data.get("overwrite_auth_backups", False)):
-        return api_error(f"认证备份与本机接口快照冲突：{', '.join(auth_conflicts)}。请明确确认覆盖后再恢复。", 409)
-    result = _restore_global_backup_payload(
-        payload,
-        selected_keys,
-        overwrite_auth_backups=bool(data.get("overwrite_auth_backups", False)),
-    )
+    try:
+        result = _restore_global_backup_payload(
+            payload, selected_keys,
+            overwrite_auth_backups=data.get("overwrite_auth_backups") is True,
+            confirmed_interfaces=data.get("confirmed_interfaces"),
+        )
+    except (AuthConflict, BackupReadError):
+        raise
+    except Exception as exc:
+        logger.warning(f"全局备份恢复失败：{type(exc).__name__}")
+        return api_error("备份恢复失败，请核对磁盘空间、文件权限及恢复日志", 500)
     logger.info(f"全局备份导入完成：已恢复 {len(result['restored'])} 项，跳过 {len(result['skipped'])} 项")
     return api_success(result)
 
@@ -2000,7 +2105,7 @@ def api_disaster_backup_export():
         backup["_selected_modules"] = selected_modules
         backup_bytes = json.dumps(backup, ensure_ascii=False, indent=2).encode("utf-8")
         deployment_bytes = json.dumps(
-            _deployment_recovery_manifest(), ensure_ascii=False, indent=2,
+            _deployment_recovery_manifest(backup), ensure_ascii=False, indent=2,
         ).encode("utf-8")
         checksums: dict[str, str] = {}
         archive_files = []
@@ -2009,9 +2114,13 @@ def api_disaster_backup_export():
             for path in sorted(Path(archive_dir).glob("stb-boot-*")):
                 if path.suffix.lower() not in {".pcap", ".pcapng"}:
                     continue
+                if path.resolve() != path.absolute():
+                    raise ValueError("抓包归档路径不能含有链接")
                 if path.is_file():
                     archive_files.append((f"pcaps/{path.name}", path))
                     manifest = Path(archive_dir) / f"{path.stem}.artifacts" / "manifest.json"
+                    if manifest.resolve() != manifest.absolute():
+                        raise ValueError("协议清单路径不能含有链接")
                     if manifest.is_file():
                         archive_files.append((f"metadata/{path.stem}.manifest.json", manifest))
         # Use the same limits before doing expensive compression and after writing.
@@ -2094,7 +2203,7 @@ def api_disaster_backup_import():
                     f"归档中已存在同名但内容不同的文件：{archive_conflicts[0]}。为避免覆盖原始抓包，已取消恢复。",
                     409,
                 )
-            auth_conflicts = _auth_backup_conflicts(payload)
+            confirmed_interfaces = request.form.getlist("confirmed_interfaces")
             selected = [key for key, _ in _BACKUP_FILES if payload.get(key) is not None]
             if payload.get(_CREDENTIAL_BACKUP_KEY) is not None:
                 selected.append(_CREDENTIAL_BACKUP_KEY)
@@ -2104,16 +2213,16 @@ def api_disaster_backup_import():
                 if member in archive_skipped:
                     continue
                 with zf.open(member) as content:
-                    transaction.stage(target, content)
+                    transaction.stage(target, content, create_only=True)
                 imported_archives.append(member)
             result = _restore_global_backup_payload(
-                payload, selected, overwrite_auth_backups=True, transaction=transaction,
+                payload, selected, overwrite_auth_backups=bool(confirmed_interfaces),
+                confirmed_interfaces=confirmed_interfaces, transaction=transaction,
             )
         result.update({
             "pcap_archives_restored": sum(name.startswith("pcaps/") for name in imported_archives),
             "protocol_manifests_restored": sum(name.startswith("metadata/") for name in imported_archives),
             "archive_files_skipped": len(archive_skipped),
-            "auth_conflicts_overwritten": auth_conflicts,
             "network_restore_required": True,
         })
         result["warnings"].append(
@@ -2126,6 +2235,10 @@ def api_disaster_backup_import():
         response = api_success(result)
         response.headers["Cache-Control"] = "no-store, max-age=0"
         return response
+    except (AuthConflict, BackupReadError):
+        raise
+    except FileExistsError:
+        return api_error("归档文件在恢复期间出现冲突，已取消恢复", 409)
     except zipfile.BadZipFile:
         return api_error("无法读取 ZIP 文件，文件可能已损坏", 400)
     except ValueError as exc:
@@ -2140,21 +2253,25 @@ def api_disaster_backup_import():
 
 
 @app.post("/api/backup/clear-all")
+@serialized_storage
 def api_backup_clear_all():
     """Delete all locally persisted config/data files, resetting the app to a fresh state."""
     data = request.get_json(silent=True) or {}
-    if data.get("confirmed") is not True:
+    if not isinstance(data, dict) or data.get("confirmed") is not True:
         return api_error("请在页面完成两次确认后再清除", 400)
-    cleared: list[str] = []
-    for key, path in _BACKUP_FILES:
-        try:
-            if path.exists():
-                path.unlink()
-            cleared.append(key)
-        except Exception as exc:
-            logger.warning(f"清除配置失败：{key}: {exc}")
-    epg_key_store.clear_epg_key()
-    cleared.append("epg_local_key")
+    targets = dict(_BACKUP_FILES, epg_local_key=epg_key_store.path,
+                   uios_session=token_store.uios_session_path)
+    try:
+        transaction = RestoreTransaction(DATA_DIR)
+        for path in targets.values():
+            transaction.stage_delete(path)
+        transaction.commit()
+        if any(path.exists() for path in targets.values()):
+            raise OSError("clear verification failed")
+    except Exception as exc:
+        logger.warning(f"清除配置失败：{type(exc).__name__}")
+        return api_error("清除未完成，请核对文件权限与恢复日志", 500)
+    cleared = list(targets)
     operator_channel_store.invalidate()
     logger.info(f"本地配置已清除：{', '.join(cleared) or '无'}")
     return api_success({"cleared": cleared})
@@ -3374,8 +3491,12 @@ def api_iptv_auth_backup_import():
     data = request.get_json(silent=True) or {}
     try:
         return api_success(iptv_auth_service.backup_import(data))
-    except Exception as exc:
-        return api_error(str(exc))
+    except FileExistsError:
+        return api_error("已有同名接口快照，请明确确认覆盖", 409)
+    except BackupReadError:
+        raise
+    except Exception:
+        return api_error("无法导入接口快照，请检查备份格式及文件权限")
 
 
 @app.post("/api/iptv-auth/restore")

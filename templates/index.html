@@ -311,7 +311,7 @@
             <div class="button-row">
               <button id="iptvAuthRefreshBtn" class="secondary" type="button">刷新状态</button>
             </div>
-            <p class="task-description">此页生成的接口初始状态会自动纳入「发现」页的全局备份；导入与恢复模块也统一在该处操作。</p>
+            <p class="task-description">要备份接口初始状态，请在「发现」页勾选「IPTV 认证备份」。恢复时保留其他接口，覆盖同名快照需要确认。</p>
             <div id="iptvAuthStatus" class="result-box muted">请选择接口并刷新状态。</div>
             <div class="section-subtitle mt-12">
               <h3>实验性一键认证与恢复</h3>
@@ -852,7 +852,7 @@
         <span>全选（完整迁移）</span>
         <small>全选后可用于更换容器或机器，恢复配置、凭据与历史 PCAP，无需重新抓包。</small>
       </label>
-      <div id="backupExportSummary" class="result-box muted">常规模块默认已选；“密码与密钥”和“历史原始 PCAP”默认不选。</div>
+      <div id="backupExportSummary" class="result-box muted">常规模块默认已选。敏感模块需要单独勾选。</div>
       <div id="backupExportModules" class="backup-module-list"></div>
       <div class="dialog-actions">
         <button id="backupExportSelectAll" class="secondary" type="button">全选</button>

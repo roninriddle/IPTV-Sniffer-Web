@@ -1126,6 +1126,7 @@ const BACKUP_MODULES = [
   ["channel_snapshots", "频道列表快照"],
   ["subscription_candidates", "订阅频道清单"],
 ];
+const PRIVATE_BACKUP_MODULES = new Set(["credentials", "pcap_archives", "operator_channels", "stb_token", "iptv_auth_backups"]);
 let pendingGlobalBackup = null;
 let pendingAuthBackupConflicts = [];
 
@@ -1133,33 +1134,27 @@ function updateBackupExportConfirmState() {
   const moduleInputs = [...document.querySelectorAll("#backupExportModules input")];
   const selected = moduleInputs.filter((input) => input.checked).map((input) => input.value);
   $("backupExportConfirm").disabled = !selected.length;
-  const includeCredentials = Boolean(document.querySelector('#backupExportModules input[value="credentials"]:checked'));
-  const includePcaps = Boolean(document.querySelector('#backupExportModules input[value="pcap_archives"]:checked'));
+  const sensitive = selected.some((key) => PRIVATE_BACKUP_MODULES.has(key));
+  const format = selected.includes("pcap_archives") ? "ZIP" : "JSON";
   if ($("backupExportAll")) {
     $("backupExportAll").checked = moduleInputs.length > 0 && selected.length === moduleInputs.length;
     $("backupExportAll").indeterminate = selected.length > 0 && selected.length < moduleInputs.length;
   }
   const summary = $("backupExportSummary");
   if (summary) {
-    summary.className = `result-box ${includeCredentials || includePcaps ? "warning" : "muted"}`;
-    if (includeCredentials && includePcaps) {
-      summary.textContent = "已选择明文凭据和历史 PCAP：将生成可用于换容器/换机器的迁移 ZIP，请仅保存在可信私有位置。";
-    } else if (includePcaps) {
-      summary.textContent = "已选择历史 PCAP：将生成带 SHA-256 校验的 ZIP；PCAP 可能包含认证流量。";
-    } else if (includeCredentials) {
-      summary.textContent = "已选择“密码与密钥”：IPTV 密码和 DES/DES3 密钥将以明文写入 JSON，请仅保存到可信位置。";
-    } else {
-      summary.textContent = "当前导出轻量 JSON，不包含密码、密钥和原始 PCAP。";
-    }
+    summary.className = `result-box ${sensitive ? "warning" : "muted"}`;
+    summary.textContent = sensitive
+      ? `已选敏感模块。导出的 ${format} 可能含明文认证信息、回看地址或原始抓包，请仅保存在可信私有位置。`
+      : "轻量 JSON 默认排除密码、密钥、机顶盒认证信息、接口快照、运营商频道表和原始抓包。";
   }
 }
 
 function showBackupExportDialog() {
   $("backupExportModules").innerHTML = BACKUP_MODULES.map(([key, label]) => `
     <label class="backup-module-row">
-      <input type="checkbox" value="${escapeHtml(key)}" ${key === "credentials" || key === "pcap_archives" ? "" : "checked"}>
+      <input type="checkbox" value="${escapeHtml(key)}" ${PRIVATE_BACKUP_MODULES.has(key) ? "" : "checked"}>
       <span>${escapeHtml(label)}</span>
-      ${key === "credentials" ? "<small>以明文写入</small>" : key === "pcap_archives" ? "<small>与协议清单一起写入 ZIP</small>" : ""}
+      ${PRIVATE_BACKUP_MODULES.has(key) ? "<small>含敏感数据</small>" : ""}
     </label>`).join("");
   $("backupExportModules").querySelectorAll("input").forEach((input) => input.addEventListener("change", updateBackupExportConfirmState));
   updateBackupExportConfirmState();
@@ -1205,7 +1200,7 @@ function showBackupRestoreDialog(backup, filename, authConflicts = []) {
   $("backupRestoreSummary").textContent = `文件：${filename}${version}，备份格式 v${schemaVersion}。请选择要恢复的模块；未勾选的内容不会被修改。完整恢复回看需要同时选择“应用与导出设置”和“运营商频道表”，恢复后再执行回看刷新。${legacyNote}`;
   $("backupRestoreModules").innerHTML = modules.map(([key, label]) => {
     const hasAuthConflict = key === "iptv_auth_backups" && authConflicts.length > 0;
-    const isSensitive = key === "credentials";
+    const isSensitive = PRIVATE_BACKUP_MODULES.has(key);
     const detail = hasAuthConflict
       ? `与本机 ${authConflicts.join("、")} 快照冲突，需明确勾选才覆盖`
       : backupModuleDetail(key, backup[key]);
@@ -1235,8 +1230,18 @@ $("backupImportFile").addEventListener("change", async function () {
     const formData = new FormData();
     formData.append("confirmed", "true"); formData.append("file", file, file.name);
     try {
-      const resp = await fetch("/api/backup/disaster-import", {method: "POST", body: formData});
-      const body = await resp.json().catch(() => ({}));
+      const restore = () => fetch("/api/backup/disaster-import", {method: "POST", body: formData});
+      let resp = await restore();
+      let body = await resp.json().catch(() => ({}));
+      if (resp.status === 409 && body.auth_conflicts?.length) {
+        if (!confirm(`迁移包与本机接口 ${body.auth_conflicts.join("、")} 的快照冲突。是否覆盖这些接口并保留其他接口？`)) {
+          box.textContent = "已取消恢复，未更改本机数据。";
+          return;
+        }
+        body.auth_conflicts.forEach((name) => formData.append("confirmed_interfaces", name));
+        resp = await restore();
+        body = await resp.json().catch(() => ({}));
+      }
       if (!resp.ok || !body.success) throw new Error(body.error || `恢复失败：${resp.status}`);
       const result = body.data || {};
       box.className = "result-box ok";
@@ -1251,14 +1256,16 @@ $("backupImportFile").addEventListener("change", async function () {
   try {
     const text = await file.text();
     if (file.name.toLowerCase().endsWith(".json")) {
-      try {
+      const backup = JSON.parse(text);
+      const isBackup = backup && !Array.isArray(backup) && backup._format !== "iptv-sniffer-channels" &&
+        (backup._version !== undefined || backup.schema_version !== undefined || backup.initial ||
+         BACKUP_MODULES.some(([key]) => Object.hasOwn(backup, key)));
+      if (isBackup) {
         const inspection = await requestJson("/api/backup/inspect", {
-          method: "POST", body: JSON.stringify({backup: JSON.parse(text)}),
+          method: "POST", body: JSON.stringify({backup}),
         });
         showBackupRestoreDialog(inspection.backup, file.name, inspection.auth_conflicts || []);
         return;
-      } catch (_) {
-        // channels.json is also JSON, but is a channel export rather than a global backup.
       }
     }
     box.hidden = false; box.className = "result-box warning";
@@ -1288,6 +1295,8 @@ $("backupRestoreForm").addEventListener("submit", async (event) => {
   event.preventDefault();
   const modules = [...document.querySelectorAll("#backupRestoreModules input:checked")].map((input) => input.value);
   if (!pendingGlobalBackup || !modules.length) return;
+  if (modules.includes("iptv_auth_backups") && pendingAuthBackupConflicts.length &&
+      !confirm(`确认覆盖本机接口 ${pendingAuthBackupConflicts.join("、")} 的现有快照？其他接口将保留。`)) return;
   const btn = $("backupRestoreConfirm");
   const box = $("backupStatus");
   btn.disabled = true;
@@ -1298,6 +1307,7 @@ $("backupRestoreForm").addEventListener("submit", async (event) => {
       method: "POST", body: JSON.stringify({
         backup: pendingGlobalBackup,
         modules,
+        confirmed_interfaces: pendingAuthBackupConflicts,
         overwrite_auth_backups: modules.includes("iptv_auth_backups") && pendingAuthBackupConflicts.length > 0,
       }),
     });
@@ -1311,6 +1321,7 @@ $("backupRestoreForm").addEventListener("submit", async (event) => {
     loadIptvAuthSummary().catch(() => {});
     setTimeout(() => location.reload(), 2000);
   } catch (err) {
+    $("backupRestoreDialog").close();
     box.className = "result-box error";
     box.textContent = `恢复失败：${err.message}`;
   } finally { btn.disabled = false; }
@@ -1342,6 +1353,12 @@ $("backupExportForm").addEventListener("submit", async (event) => {
         frame = document.createElement("iframe");
         frame.name = "migrationBackupDownloadFrame";
         frame.hidden = true;
+        frame.addEventListener("load", () => {
+          if (frame.contentDocument?.body?.textContent.trim()) {
+            box.hidden = false; box.className = "result-box error";
+            box.textContent = "生成迁移备份失败，请检查所选数据的完整性、磁盘空间和文件权限。";
+          }
+        });
         document.body.appendChild(frame);
       }
       const form = document.createElement("form");
@@ -1359,6 +1376,8 @@ $("backupExportForm").addEventListener("submit", async (event) => {
       box.textContent = "正在生成迁移备份 ZIP……历史 PCAP 较大时需要等待，下载会自动开始。";
       return;
     }
+    if (modules.some((key) => PRIVATE_BACKUP_MODULES.has(key)) &&
+        !confirm("备份将以明文包含所选敏感信息。确认导出到可信位置？")) return;
     const resp = await fetch("/api/backup/export", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({modules})});
     if (!resp.ok) {
       const data = await resp.json().catch(() => ({}));
@@ -1374,13 +1393,14 @@ $("backupExportForm").addEventListener("submit", async (event) => {
     box.hidden = false; box.className = "result-box ok";
     box.textContent = `备份已导出：${modules.map((key) => BACKUP_MODULES.find((item) => item[0] === key)?.[1] || key).join("、")}。`;
   } catch (err) {
+    $("backupExportDialog").close();
     box.hidden = false; box.className = "result-box error";
     box.textContent = `导出失败：${err.message}`;
   } finally { btn.disabled = false; }
 });
 $("backupClearAllBtn")?.addEventListener("click", async () => {
   if (!confirmTwice(
-    "将清除全部本地配置：设置、频道列表、运营商频道表、发现的频道、FCC 记录、回看 Token、IPTV 认证备份、频道快照。此操作不可恢复，建议先点「导出到本地」备份。是否继续？",
+    "将清除全部本地配置：设置、频道列表、运营商频道表、发现的频道、FCC 记录、回看 Token、UIOS 会话、密码与密钥、IPTV 认证备份、频道快照和订阅清单。保留原始 PCAP 和协议清单。此操作不可恢复，建议先点「导出到本地」备份。是否继续？",
     "再次确认：所有本地配置即将永久清除，是否执行？",
   )) return;
   const btn = $("backupClearAllBtn");

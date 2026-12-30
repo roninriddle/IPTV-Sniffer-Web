@@ -2,7 +2,16 @@
 
 从机顶盒开机流量中发现频道，管理订阅、EPG 与回看，并提供固定的播放器订阅地址。适用于飞牛 NAS、Linux Docker 和交换机镜像口环境。
 
-当前版本 **1.4.2** 更新 Docker 镜像中的 Alpine 安全依赖，包含回看解码验证、RTSP 路由诊断和频道验证记录。完整变化见 [1.4.2 更新说明](docs/releases/1.4.2.md)。
+当前版本 **1.4.3** 修复了恢复备份时其他网卡快照可能丢失的问题，保留局域网免密管理，并提供可选密码。详见 [1.4.3 更新说明](docs/releases/1.4.3.md)。
+
+### 管理访问与数据保护
+
+升级前请独立备份 `data/` 和 `output/`。恢复暂存区和目标文件应放在同一文件系统中，建议将整个 `data/` 作为一个目录挂载。
+
+- 默认免密，手机和电脑可直接打开 `http://<NAS 的局域网地址>:8787`。允许本机、IPv4 私网（10/8、172.16/12、192.168/16）、IPv6 本地地址（fc00::/7、fe80::/10）直连管理页面和管理 API。免密时同一可信网络内的设备都能管理和清除数据。请勿把端口映射到公网，转发或地址转换可能隐藏真实来源。
+- 管理密码可选。需要登录保护或使用反向代理时，将独立的单行密码文件只读挂入容器，在 `IPTV_ADMIN_PASSWORD_FILE` 中填写容器内路径。Compose 中的挂载和环境变量示例需配套启用。用户为 `admin`，启用后本机和局域网管理均需登录。请限制文件读取权限，勿把密码放入源码、URL、命令或备份。通过 HTTPS 反向代理使用 HTTP Basic 时，保留原始 Host，限制到后端端口的直接访问。
+- 现有播放器订阅、直播、回看、HLS 和 EPG 继续使用原地址，无需管理密码。默认仍监听全部接口以兼容播放器，请只对可信网络开放。可用 `WEB_HOST` 限制监听地址。本机健康检查保留。
+- Compose 默认只额外申请 `NET_RAW`。需要使用认证助手和路由管理时，单独启用 `NET_ADMIN` 后再使用这些功能。
 
 ## 快速开始
 
@@ -14,14 +23,13 @@ docker run -d \
   --name iptv-sniffer-web \
   --network host \
   --cap-add NET_RAW \
-  --cap-add NET_ADMIN \
   -e TZ=Asia/Shanghai \
   -v "$(pwd)/data:/app/data" \
   -v "$(pwd)/output:/app/output" \
-  roninriddle/iptv-sniffer-web:1.4.2
+  roninriddle/iptv-sniffer-web:1.4.3
 ```
 
-访问 `http://宿主机IP:8787`。镜像支持 `linux/amd64` 和 `linux/arm64`，发布成功后可用 `1.4.2` 或 `latest` 标签获取。
+访问 `http://宿主机IP:8787`。镜像支持 `linux/amd64` 和 `linux/arm64`，可用 `1.4.3` 或 `latest` 标签获取。
 
 `data/` 保存频道、设置、认证材料与历史抓包；`output/` 保存导出文件。升级前请从网页导出备份，并保留这两个目录。源码构建可使用 `docker compose up -d --build`。
 
@@ -139,11 +147,12 @@ UIOS 会话凭据仅保存于本地 `data/uios-session.secret`（0600），不�
 
 「导入频道 / 恢复备份」是统一入口，支持应用导出的 M3U、rtp2httpd 源文件、`channels.json` 和按模块备份。
 
-- 普通 JSON 备份默认不包含密码、密钥与原始 PCAP；敏感模块需要主动选择。
+- 默认不导出密码与密钥、机顶盒认证记录、接口快照、运营商频道表和原始 PCAP。敏感模块需主动勾选。普通设置和频道仍可能含私有地址，应妥善保管。
 - 更换容器或宿主机时，选择「全选（完整迁移）」导出 ZIP，包含设置、频道、认证材料、历史 PCAP、协议清单与 SHA-256 校验清单。敏感材料为明文，请存于可信位置。
-- 只有选择历史 PCAP 时才生成 ZIP；未选时使用轻量 JSON。导出与 ZIP 恢复需要连续两次确认。
+- 只有选择历史 PCAP 时才生成 ZIP，未选时使用轻量 JSON。ZIP 导出与恢复需要连续两次确认。已选文件损坏或无法读取时会终止导出。
 - ZIP 恢复先校验并暂存，拒绝额外路径、损坏文件和同名不同内容的 PCAP；相同内容会跳过。同步写入故障会回滚，但不保证断电时跨文件原子恢复。回滚失败时保留私有 `.restore-*/journal.json` 供人工恢复。
-- 未选敏感模块时不会清空本机凭据；导入旧设置中的密码与密钥会归入敏感模块。已有同名接口的认证备份默认不覆盖。
+- 未选敏感模块时不会清空本机凭据。旧版单接口备份和全局 JSON、ZIP 都按网卡名合并，只在确认后覆盖同名快照，保留其他接口。发现冲突后可取消整个恢复。
+- 清除所有配置会一并清除本机密码、密钥和 UIOS 会话，保留原始 PCAP 与协议清单。文件操作失败时尝试回滚，请按错误提示核查恢复日志。UIOS 会话始终不随便携备份导出。
 - 恢复回看时，先恢复设置和运营商频道表，再刷新回看。备份不包含 Docker 镜像、应用日志、缓存、运行中的 DHCP 进程或 Cookie/JSESSIONID。
 
 原始 PCAP 保存在 `data/stb-captures/`，重启或网页重置不会删除。频道发现页可以下载或经两次确认删除抓包及协议清单。PCAP 可能包含认证报文。
@@ -174,13 +183,15 @@ UIOS 会话凭据仅保存于本地 `data/uios-session.secret`（0600），不�
 
 ## 开发与发布
 
+运行镜像仅包含应用所需组件和版本校验脚本。常规回归不包含独立的密钥恢复工具测试。
+
 仓库仅维护 `main` 分支，通过版本标签发布镜像。应用、Compose、bake 与 Git 标签必须一致：
 
 ```bash
 python -m pip install --require-hashes -r requirements-dev.lock
 python -m pytest -q
 node --test tests/settings-queue.test.cjs
-python tools/check_release.py --tag v1.4.2
+python tools/check_release.py --tag v1.4.3
 ```
 
 推送版本标签后，GitHub Actions 对同一提交运行 Linux/macOS 回归、amd64/arm64 构建和运行检查，生成 SBOM 并扫描可修复的 HIGH/CRITICAL 漏洞，通过后发布至 Docker Hub 和 GHCR。运行依赖带哈希锁定，基础镜像固定 digest。发布凭据使用 GitHub Secrets `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`。
@@ -191,7 +202,8 @@ python tools/check_release.py --tag v1.4.2
 
 | 版本 | 更新摘要 |
 | --- | --- |
-| **1.4.2** | 更新镜像中的 Kerberos 库、musl 和 zlib，修复双架构镜像安全扫描。 |
+| **1.4.3** | 改为按网卡合并备份，保护已有抓包。敏感模块需要主动选择，清除配置时同步清除 UIOS 会话。支持局域网免密管理和可选密码。 |
+| 1.4.2 | 更新镜像中的 Kerberos 库、musl 和 zlib，修复双架构镜像安全扫描。 |
 | 1.4.1 | 新增手动回看解码验证、可选定时抽测、RTSP 跳转与路由诊断、频道验证状态。UIOS 分别记录节目回看与直播时移。 |
 | 1.4.0 | 改善手机认证、订阅与回看设置；常用订阅收敛为两个入口；新增华为／电信 UDP/RTCP FCC 请求识别并明确无 FCC 时的组播播放与补抓步骤；UIOS 显示实际会话状态并隐藏不适用密钥字段；统一静态导出布局。 |
 | 1.3.10 | 增加北京联通 UIOS 回看／时移动态取链、IPTV 网口与 RTP/AVP/UDP 适配；修复订阅重复时区偏移；认证及续租恢复已捕获服务器的主机路由；含 HTTP 音视频的大抓包保留资源上限并继续解析控制流。 |

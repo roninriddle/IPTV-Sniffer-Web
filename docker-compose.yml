@@ -1,17 +1,20 @@
 services:
   iptv-sniffer-web:
     build: .
-    image: roninriddle/iptv-sniffer-web:1.4.2
+    image: roninriddle/iptv-sniffer-web:1.4.3
     container_name: iptv-sniffer-web
     network_mode: host
     cap_add:
-      - NET_ADMIN
+      # 仅在启用认证助手或管理路由时取消下一行的注释。
+      # - NET_ADMIN
       - NET_RAW
     environment:
       TZ: Asia/Shanghai
       DATA_DIR: /app/data
       OUTPUT_DIR: /app/output
-      WEB_HOST: 0.0.0.0
+      WEB_HOST: ${WEB_HOST:-0.0.0.0}
+      # 默认允许局域网直连免密管理。启用可选密码时同时取消下方只读挂载的注释。
+      # IPTV_ADMIN_PASSWORD_FILE: /run/secrets/iptv-admin
       WEB_PORT: 8787
       RTP2HTTPD_PORT: 5140
       # 可选：挂载 rtp2httpd 配置后填写路径，播放诊断会读取 upstream-interface / external-m3u。
@@ -21,6 +24,7 @@ services:
     volumes:
       - ./data:/app/data
       - ./output:/app/output
+      # - /etc/iptv-sniffer/admin-password:/run/secrets/iptv-admin:ro
       # 如需播放诊断读取 rtp2httpd 配置，可按实际路径挂载为只读。
       # - /vol1/@appconf/rtp2httpd/rtp2httpd.conf:/host/vol1/@appconf/rtp2httpd/rtp2httpd.conf:ro
       # OpenWrt / ImmortalWrt 的 UCI 配置同理挂载：

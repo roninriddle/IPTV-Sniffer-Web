@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from config import APP_VERSION
-from services.backup_service import STORAGE_LOCK
+from services.backup_service import STORAGE_LOCK, auth_interfaces, read_auth_backup
 from services.log_service import AppLogger
 
 
@@ -167,11 +167,8 @@ class IptvAuthService:
         }
 
     def _backup_data(self) -> dict[str, Any]:
-        data = _safe_load_json(self.backup_path, {"interfaces": {}})
-        if not isinstance(data, dict):
-            data = {"interfaces": {}}
-        data.setdefault("interfaces", {})
-        return data
+        with self._backup_lock:
+            return read_auth_backup(self.backup_path)
 
     def _write_backup_data(self, data: dict[str, Any]) -> None:
         _atomic_dump_json(self.backup_path, data)
@@ -711,8 +708,11 @@ exit 0
         initial = data.get("initial")
         if not iface or not isinstance(initial, dict):
             raise ValueError("备份文件格式无效，需包含 interface 和 initial 字段。")
+        auth_interfaces({"interfaces": {iface: {"initial": initial}}})
         with self._backup_lock:
             raw = self._backup_data()
+            if iface in raw["interfaces"] and data.get("overwrite_auth_backups") is not True:
+                raise FileExistsError("已有同名接口快照，请明确确认覆盖")
             entry = raw["interfaces"].setdefault(iface, {"history": []})
             entry["initial"] = initial
             self._write_backup_data(raw)

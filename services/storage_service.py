@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from config import DEFAULT_SETTINGS, MAX_TIMED_CAPTURE_SECONDS
-from services.backup_service import STORAGE_LOCK
+from services.backup_service import STORAGE_LOCK, read_object
 from utils import classify_channel_name, stream_key, valid_ip_or_host
 
 
@@ -50,9 +50,9 @@ class SettingsStore:
         self.path = path
         self._lock = STORAGE_LOCK
 
-    def load(self) -> dict[str, Any]:
+    def load(self, *, strict=False) -> dict[str, Any]:
         with self._lock:
-            data = _safe_load_json(self.path, {})
+            data = read_object(self.path, {}) if strict else _safe_load_json(self.path, {})
             merged = DEFAULT_SETTINGS.copy()
             if isinstance(data, dict):
                 merged.update(data)
@@ -61,7 +61,7 @@ class SettingsStore:
     def save(self, data: dict[str, Any]) -> dict[str, Any]:
         data = self.validate_update(data)
         with self._lock:
-            current = self.load()
+            current = self.load(strict=True)
             current.update(data)
             _atomic_dump_json(self.path, current)
             return current
@@ -470,17 +470,21 @@ class StbTokenStore:
                 return {}
             return data.get("auth_info") or {}
 
+    @property
+    def uios_session_path(self) -> Path:
+        return self.path.with_name("uios-session.secret")
+
     def load_uios_session(self) -> dict[str, Any]:
         # Separate from portable token/identity backups and public API views.
         with self._lock:
-            data = _safe_load_json(self.path.with_name("uios-session.secret"), {})
+            data = _safe_load_json(self.uios_session_path, {})
             return data if isinstance(data, dict) else {}
 
     def save_uios_session(self, session: dict[str, Any]) -> None:
         if not session.get("authorization") or not session.get("endpoint"):
             return
         with self._lock:
-            path = self.path.with_name("uios-session.secret")
+            path = self.uios_session_path
             _atomic_dump_json(path, session)
             os.chmod(path, 0o600)
 

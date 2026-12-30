@@ -35,7 +35,7 @@ RUN pip install --no-cache-dir --require-hashes -r /app/requirements.lock
 
 COPY app.py config.py models.py utils.py /app/
 COPY services /app/services
-COPY tools /app/tools
+COPY tools/__init__.py tools/check_release.py /app/tools/
 COPY templates /app/templates
 COPY static /app/static
 

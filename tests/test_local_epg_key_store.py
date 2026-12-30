@@ -229,11 +229,17 @@ def test_credential_restore_error_never_echoes_secret(tmp_path, monkeypatch):
     secret_value = "do-not-log-this-secret"
     logger = AppLogger(tmp_path / "app.log")
 
-    class FailingSettingsStore(SettingsStore):
-        def save(self, data):
-            raise ValueError(f"failed while handling {secret_value}")
+    calls = []
+    def fail_stage(self, target, value):
+        calls.append(target)
+        raise OSError(f"failed while handling {secret_value}")
 
-    monkeypatch.setattr(app_module, "settings_store", FailingSettingsStore(tmp_path / "settings.json"))
+    settings = SettingsStore(tmp_path / "settings.json")
+    settings.save({"http_port": 5140})
+    before = settings.path.read_bytes()
+    monkeypatch.setattr(app_module, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(app_module.RestoreTransaction, "stage_json", fail_stage)
+    monkeypatch.setattr(app_module, "settings_store", settings)
     monkeypatch.setattr(app_module, "epg_key_store", LocalSecretStore(tmp_path / "epg-key.secret"))
     monkeypatch.setattr(app_module, "logger", logger)
     response = app_module.app.test_client().post("/api/backup/import", json={
@@ -241,7 +247,10 @@ def test_credential_restore_error_never_echoes_secret(tmp_path, monkeypatch):
         "modules": ["credentials"],
     })
 
-    assert response.status_code == 200
+    assert calls == [settings.path]
+    assert response.status_code == 500
+    assert settings.path.read_bytes() == before
+    assert not list(tmp_path.glob(".restore-*"))
     assert secret_value not in response.get_data(as_text=True)
     assert secret_value not in (tmp_path / "app.log").read_text(encoding="utf-8")
 
